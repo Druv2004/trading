@@ -15,7 +15,11 @@ Production-ready Auto Trading / Investment Management platform ("StableYourShiel
 - Frontend: React + React Router + TanStack Query + Tailwind + shadcn/ui + Recharts + sonner. Fonts: Outfit/Manrope/IBM Plex Mono. Blue+white theme, dark-navy sidebar, gold accents.
 
 ## Implemented (2026-06)
-- Public landing page (hero, how-it-works, packages, disclaimer, rewards, FAQ, footer with contact)
+- Public landing page (hero, how-it-works, packages, disclaimer, rewards, FAQ, footer with contact) + Legal pages (Terms, Privacy, Risk, Refund, AML, KYC, Cookie) at /legal/:page
+- KYC/Compliance: user submits legal name/DOB/country/address + ID doc & selfie to Emergent object storage; admin review (approve/reject); secure JWT+ownership-gated file download; user Verification page KYC section; admin KYC page
+- Security: TOTP 2FA (mandatory for admins via full-screen gate), 10 one-time backup codes, OTP resend cooldown (60s), payout-wallet cooling-off (24h), new-device login email + in-app alerts
+- Live/demo fallback integrations: Resend email OTP, Twilio SMS OTP, TronGrid/Etherscan on-chain deposit verification
+- Admin CSV/PDF exports (users, deposits, withdrawals, ledger)
 - Auth: register (unique email+phone), login (email OR phone), Google OAuth, logout, brute-force lockout, JWT
 - Email/phone OTP verification (demo mode)
 - User Dashboard: overview stat cards + earnings line chart + income pie, My Investments, Deposit (package select, wallet QR, copy address, tx submit + verify, Trust Wallet notes), Withdraw (schedule rules, balance reserve, history, cancel), Transactions ledger with filter, My Team (referral link, expandable tree), Rank & Rewards (progress, ladder, royalty tiers), Notifications, Support tickets, Profile + sessions, Verification

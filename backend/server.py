@@ -18,8 +18,8 @@ import httpx
 from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Annotated, Any
-from fastapi import FastAPI, APIRouter, Request, HTTPException, Depends
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, APIRouter, Request, HTTPException, Depends, UploadFile, File, Form, Header, Query
+from fastapi.responses import StreamingResponse, Response
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr, BeforeValidator, ConfigDict
@@ -42,6 +42,50 @@ app = FastAPI(title="StableYourShield API")
 api = APIRouter(prefix="/api")
 
 PyObjectId = Annotated[str, BeforeValidator(str)]
+
+
+# ----------------------------------------------------------------------------
+# Object storage (KYC documents)
+# ----------------------------------------------------------------------------
+STORAGE_BASE = (os.environ.get("INTEGRATION_PROXY_URL") or "").strip() or "https://integrations.emergentagent.com"
+STORAGE_URL = STORAGE_BASE.rstrip("/") + "/objstore/api/v1/storage"
+EMERGENT_KEY = os.environ.get("EMERGENT_LLM_KEY")
+APP_NAME = "stableyourshield"
+storage_key = None
+
+
+def init_storage(force=False):
+    global storage_key
+    if storage_key and not force:
+        return storage_key
+    resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_KEY}, timeout=30)
+    resp.raise_for_status()
+    storage_key = resp.json()["storage_key"]
+    return storage_key
+
+
+def put_object(path, data, content_type):
+    key = init_storage()
+    resp = requests.put(f"{STORAGE_URL}/objects/{path}",
+                        headers={"X-Storage-Key": key, "Content-Type": content_type},
+                        data=data, timeout=120)
+    if resp.status_code == 404:
+        key = init_storage(force=True)
+        resp = requests.put(f"{STORAGE_URL}/objects/{path}",
+                            headers={"X-Storage-Key": key, "Content-Type": content_type},
+                            data=data, timeout=120)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_object(path):
+    key = init_storage()
+    resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    if resp.status_code == 404:
+        key = init_storage(force=True)
+        resp = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": key}, timeout=60)
+    resp.raise_for_status()
+    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
 
 
 def now_utc():
@@ -1581,6 +1625,105 @@ async def admin_audit_logs(admin=Depends(require_admin)):
 
 
 # ----------------------------------------------------------------------------
+# KYC / COMPLIANCE
+# ----------------------------------------------------------------------------
+import uuid as _uuid
+
+MIME_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "pdf": "application/pdf"}
+
+
+async def _upload_kyc_file(uid, file: UploadFile):
+    ext = (file.filename or "file").split(".")[-1].lower() if file and "." in (file.filename or "") else "bin"
+    if ext not in MIME_TYPES:
+        raise HTTPException(400, "Only JPG, PNG, WEBP or PDF files are allowed")
+    data = await file.read()
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(400, "File must be under 8 MB")
+    path = f"{APP_NAME}/kyc/{uid}/{_uuid.uuid4()}.{ext}"
+    res = put_object(path, data, MIME_TYPES.get(ext, "application/octet-stream"))
+    return res["path"]
+
+
+@api.get("/kyc")
+async def my_kyc(user=Depends(get_current_user)):
+    rec = await db.kyc.find_one({"user_id": str(user["_id"])}, sort=[("created_at", -1)])
+    return clean(rec)
+
+
+@api.post("/kyc")
+async def submit_kyc(
+    legal_name: str = Form(...), dob: str = Form(...), country: str = Form(...),
+    address: str = Form(...), id_document: UploadFile = File(...), selfie: UploadFile = File(...),
+    user=Depends(get_current_user)):
+    uid = str(user["_id"])
+    existing = await db.kyc.find_one({"user_id": uid, "status": {"$in": ["pending", "verified"]}})
+    if existing:
+        raise HTTPException(400, "You already have a KYC submission under review or verified.")
+    id_path = await _upload_kyc_file(uid, id_document)
+    selfie_path = await _upload_kyc_file(uid, selfie)
+    doc = {"user_id": uid, "user_name": user.get("name"), "legal_name": legal_name, "dob": dob,
+           "country": country, "address": address, "id_document_path": id_path,
+           "selfie_path": selfie_path, "status": "pending", "reject_reason": "",
+           "created_at": now_utc(), "reviewed_at": None}
+    res = await db.kyc.insert_one(doc)
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"kyc_status": "pending"}})
+    await notify(uid, "KYC submitted", "Your identity documents are under review.", "info")
+    return clean(await db.kyc.find_one({"_id": res.inserted_id}))
+
+
+@api.get("/files/{path:path}")
+async def download_file(path: str, authorization: str = Header(None), auth: str = Query(None)):
+    token = None
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:]
+    elif auth:
+        token = auth
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid session")
+    requester = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+    if not requester:
+        raise HTTPException(401, "User not found")
+    # Only the owner or an admin may view KYC files
+    owner = path.split("/")[2] if len(path.split("/")) > 2 else None
+    if not is_admin_role(requester.get("role")) and str(requester["_id"]) != owner:
+        raise HTTPException(403, "Forbidden")
+    data, ctype = get_object(path)
+    return Response(content=data, media_type=ctype)
+
+
+@api.get("/admin/kyc")
+async def admin_kyc_list(admin=Depends(require_admin), status: Optional[str] = None):
+    q = {}
+    if status:
+        q["status"] = status
+    recs = await db.kyc.find(q).sort("created_at", -1).to_list(1000)
+    return [clean(r) for r in recs]
+
+
+@api.post("/admin/kyc/{kid}/action")
+async def admin_kyc_action(kid: str, request: Request, admin=Depends(require_admin)):
+    body = await request.json()
+    action = body.get("action")
+    rec = await db.kyc.find_one({"_id": oid(kid)})
+    if not rec:
+        raise HTTPException(404, "KYC record not found")
+    new_status = "verified" if action == "approve" else "rejected"
+    await db.kyc.update_one({"_id": oid(kid)},
+        {"$set": {"status": new_status, "reject_reason": body.get("reason", ""), "reviewed_at": now_utc()}})
+    await db.users.update_one({"_id": ObjectId(rec["user_id"])}, {"$set": {"kyc_status": new_status}})
+    await audit(admin, f"kyc_{action}", rec["user_name"], new=new_status,
+                ip=request.client.host if request.client else "")
+    await notify(rec["user_id"], f"KYC {new_status}",
+                 f"Your identity verification was {new_status}." + (f" {body.get('reason','')}" if new_status == "rejected" else ""),
+                 "success" if new_status == "verified" else "warning")
+    return clean(await db.kyc.find_one({"_id": oid(kid)}))
+
+
+# ----------------------------------------------------------------------------
 # REPORTS / EXPORT (CSV + PDF)
 # ----------------------------------------------------------------------------
 async def build_dataset(dataset):
@@ -1712,6 +1855,11 @@ DEFAULT_PACKAGES = [
 
 @app.on_event("startup")
 async def startup():
+    try:
+        init_storage()
+        logger.info("Object storage initialized")
+    except Exception as e:
+        logger.error(f"Storage init failed: {e}")
     await db.users.create_index("email", unique=True)
     await db.users.create_index("phone")
     await db.users.create_index("referral_code")

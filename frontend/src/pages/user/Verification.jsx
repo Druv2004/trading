@@ -6,6 +6,7 @@ import { PageHeader } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Mail, Phone, CheckCircle2 } from "lucide-react";
+import KycSection from "@/pages/user/KycSection";
 
 export default function Verification() {
   const { user, refresh } = useAuth();
@@ -48,6 +49,7 @@ export default function Verification() {
         <Card channel="email" Icon={Mail} verified={user?.email_verified} value={user?.email} />
         <Card channel="phone" Icon={Phone} verified={user?.phone_verified} value={user?.phone} />
       </div>
+      <KycSection />
     </div>
   );
 }

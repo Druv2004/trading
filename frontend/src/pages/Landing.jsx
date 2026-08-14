@@ -177,7 +177,10 @@ export default function Landing() {
             <div>
               <h4 className="font-head text-sm font-semibold text-white">Legal</h4>
               <ul className="mt-3 space-y-2 text-sm text-slate-400">
-                <li>Terms & Conditions</li><li>Privacy Policy</li><li>Risk Disclosure</li><li>AML / KYC Policy</li>
+                <li><Link to="/legal/terms" className="hover:text-white">Terms & Conditions</Link></li>
+                <li><Link to="/legal/privacy" className="hover:text-white">Privacy Policy</Link></li>
+                <li><Link to="/legal/risk" className="hover:text-white">Risk Disclosure</Link></li>
+                <li><Link to="/legal/aml" className="hover:text-white">AML / KYC Policy</Link></li>
               </ul>
             </div>
             <div>

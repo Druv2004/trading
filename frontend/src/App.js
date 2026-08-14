@@ -6,6 +6,7 @@ import Landing from "@/pages/Landing";
 import Login from "@/pages/Login";
 import Register from "@/pages/Register";
 import GoogleCallback from "@/pages/GoogleCallback";
+import Legal from "@/pages/Legal";
 import UserLayout from "@/pages/user/UserLayout";
 import Overview from "@/pages/user/Overview";
 import Investments from "@/pages/user/Investments";
@@ -30,6 +31,7 @@ import AdminGenealogy from "@/pages/admin/AdminGenealogy";
 import AdminSettings from "@/pages/admin/AdminSettings";
 import AdminAudit from "@/pages/admin/AdminAudit";
 import AdminSupport from "@/pages/admin/AdminSupport";
+import AdminKyc from "@/pages/admin/AdminKyc";
 
 function Loader() {
   return <div className="grid min-h-screen place-items-center bg-slate-50"><div className="h-10 w-10 animate-spin rounded-full border-4 border-blue-200 border-t-blue-600" /></div>;
@@ -55,6 +57,7 @@ export default function AppRoot() {
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
           <Route path="/auth/google/callback" element={<GoogleCallback />} />
+          <Route path="/legal/:page" element={<Legal />} />
 
           <Route path="/dashboard" element={<Protected><UserLayout /></Protected>}>
             <Route index element={<Overview />} />
@@ -79,6 +82,7 @@ export default function AppRoot() {
             <Route path="returns" element={<AdminReturns />} />
             <Route path="ledger" element={<AdminLedger />} />
             <Route path="genealogy" element={<AdminGenealogy />} />
+            <Route path="kyc" element={<AdminKyc />} />
             <Route path="support" element={<AdminSupport />} />
             <Route path="audit" element={<AdminAudit />} />
             <Route path="settings" element={<AdminSettings />} />

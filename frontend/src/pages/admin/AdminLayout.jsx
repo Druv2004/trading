@@ -5,7 +5,7 @@ import { Logo } from "@/components/common";
 import Admin2FAGate from "@/pages/admin/Admin2FAGate";
 import {
   LayoutDashboard, Users, Package, ArrowDownToLine, ArrowUpFromLine, Percent,
-  BookText, Network, LifeBuoy, ScrollText, Settings, LogOut, Menu
+  BookText, Network, LifeBuoy, ScrollText, Settings, LogOut, Menu, FileCheck
 } from "lucide-react";
 
 const NAV = [
@@ -17,6 +17,7 @@ const NAV = [
   ["returns", "Returns / Performance", Percent],
   ["ledger", "Ledger", BookText],
   ["genealogy", "Referral Network", Network],
+  ["kyc", "KYC / Compliance", FileCheck],
   ["support", "Support", LifeBuoy],
   ["audit", "Audit Logs", ScrollText],
   ["settings", "Settings", Settings],
