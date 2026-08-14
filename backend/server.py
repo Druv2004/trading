@@ -135,8 +135,10 @@ async def require_active(request: Request) -> dict:
 
 async def require_admin(request: Request) -> dict:
     user = await get_current_user(request)
-    if user.get("role") not in ("admin", "super_admin", "finance_admin", "support_admin", "compliance_admin", "analyst"):
+    if not is_admin_role(user.get("role")):
         raise HTTPException(status_code=403, detail="Admin access required")
+    if not user.get("two_fa"):
+        raise HTTPException(status_code=403, detail="ADMIN_2FA_REQUIRED")
     return user
 
 
@@ -146,6 +148,21 @@ def gen_ref_code():
 
 def gen_otp():
     return ''.join(random.choices(string.digits, k=6))
+
+
+import hashlib
+
+
+def gen_backup_codes(n=10):
+    return [f"{secrets.token_hex(2)}-{secrets.token_hex(2)}".upper() for _ in range(n)]
+
+
+def hash_code(code):
+    return hashlib.sha256(code.strip().upper().encode()).hexdigest()
+
+
+def is_admin_role(role):
+    return role in ("admin", "super_admin", "finance_admin", "support_admin", "compliance_admin", "analyst")
 
 
 # ----------------------------------------------------------------------------
@@ -250,6 +267,22 @@ async def send_email_otp(to_email, code):
     except Exception as e:
         logger.error(f"Resend email failed: {e}")
         return False
+
+
+async def send_email(to_email, subject, html):
+    if not email_configured() or not to_email:
+        return False
+    try:
+        import resend
+        resend.api_key = os.environ["RESEND_API_KEY"]
+        params = {"from": os.environ.get("SENDER_EMAIL", "onboarding@resend.dev"),
+                  "to": [to_email], "subject": subject, "html": html}
+        await asyncio.to_thread(resend.Emails.send, params)
+        return True
+    except Exception as e:
+        logger.error(f"Resend email failed: {e}")
+        return False
+
 
 
 async def send_sms_otp(to_phone, code):
@@ -547,11 +580,36 @@ async def login(body: LoginIn, request: Request):
 
 
 async def _finalize_login(user, request, ip):
+    uid = str(user["_id"])
+    device = request.headers.get("User-Agent", "Unknown")[:120]
+    # new-device / new-location detection BEFORE recording this session
+    seen = await db.sessions.find_one({"user_id": uid, "$or": [{"ip": ip}, {"device": device}]})
+    is_new = seen is None
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"last_login": now_utc()}})
-    await db.sessions.insert_one({"user_id": str(user["_id"]), "ip": ip,
-        "device": request.headers.get("User-Agent", "Unknown")[:120], "created_at": now_utc()})
-    token = create_token(str(user["_id"]), user["role"])
+    await db.sessions.insert_one({"user_id": uid, "ip": ip, "device": device, "created_at": now_utc()})
+    if is_new:
+        await send_login_alert(user, ip, device)
+    token = create_token(uid, user["role"])
     return {"token": token, "user": clean(user)}
+
+
+async def send_login_alert(user, ip, device):
+    when = now_utc().strftime("%Y-%m-%d %H:%M UTC")
+    await notify(str(user["_id"]), "New sign-in detected",
+                 f"A new device or location signed in to your account on {when} (IP {ip}). If this wasn't you, secure your account and contact support.", "warning")
+    html = f"""
+    <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto">
+      <h2 style="color:#2563EB">New sign-in to StableYourShield</h2>
+      <p>Hi {user.get('name','')},</p>
+      <p>We detected a sign-in from a new device or location:</p>
+      <ul style="color:#334155;font-size:14px">
+        <li><b>Time:</b> {when}</li>
+        <li><b>IP address:</b> {ip}</li>
+        <li><b>Device:</b> {device}</li>
+      </ul>
+      <p style="color:#64748B;font-size:13px">If this was you, no action is needed. If not, change your password and enable two-factor authentication immediately.</p>
+    </div>"""
+    await send_email(user.get("email"), "New sign-in to your StableYourShield account", html)
 
 
 class TotpIn(BaseModel):
@@ -570,10 +628,34 @@ async def login_2fa(request: Request):
     except jwt.InvalidTokenError:
         raise HTTPException(401, "2FA challenge expired. Please log in again.")
     user = await db.users.find_one({"_id": ObjectId(payload["sub"]), "two_fa": True})
-    if not user or not pyotp.TOTP(user["totp_secret"]).verify(code, valid_window=1):
-        raise HTTPException(401, "Invalid authenticator code")
+    if not user:
+        raise HTTPException(401, "Invalid 2FA challenge")
+    ok = pyotp.TOTP(user["totp_secret"]).verify(code, valid_window=1)
+    used_backup = False
+    if not ok:
+        # try backup codes (one-time)
+        target = hash_code(code)
+        codes = user.get("backup_codes", [])
+        for bc in codes:
+            if bc.get("hash") == target and not bc.get("used"):
+                ok = True
+                used_backup = True
+                break
+        if used_backup:
+            await db.users.update_one(
+                {"_id": user["_id"], "backup_codes.hash": target},
+                {"$set": {"backup_codes.$.used": True}})
+    if not ok:
+        raise HTTPException(401, "Invalid authenticator or backup code")
     ip = request.client.host if request.client else "?"
-    return await _finalize_login(user, request, ip)
+    result = await _finalize_login(user, request, ip)
+    if used_backup:
+        remaining = len([c for c in (await db.users.find_one({"_id": user["_id"]})).get("backup_codes", []) if not c.get("used")])
+        await notify(str(user["_id"]), "Backup code used",
+                     f"A one-time backup code was used to sign in. {remaining} codes remain.", "warning")
+        result["backup_used"] = True
+        result["backup_remaining"] = remaining
+    return result
 
 
 @api.post("/auth/2fa/setup")
@@ -591,18 +673,35 @@ async def totp_confirm(body: TotpIn, user=Depends(get_current_user)):
     secret = user.get("totp_pending_secret")
     if not secret or not pyotp.TOTP(secret).verify(str(body.code).strip(), valid_window=1):
         raise HTTPException(400, "Invalid authenticator code")
+    codes = gen_backup_codes(10)
     await db.users.update_one({"_id": user["_id"]},
-        {"$set": {"two_fa": True, "totp_secret": secret}, "$unset": {"totp_pending_secret": ""}})
-    await notify(str(user["_id"]), "Two-factor enabled", "Authenticator 2FA is now protecting your account.", "success")
-    return clean(await db.users.find_one({"_id": user["_id"]}))
+        {"$set": {"two_fa": True, "totp_secret": secret,
+                  "backup_codes": [{"hash": hash_code(c), "used": False} for c in codes]},
+         "$unset": {"totp_pending_secret": ""}})
+    await notify(str(user["_id"]), "Two-factor enabled",
+                 "Authenticator 2FA is now protecting your account. Save your backup codes safely.", "success")
+    u = clean(await db.users.find_one({"_id": user["_id"]}))
+    return {"user": u, "backup_codes": codes}
+
+
+@api.post("/auth/2fa/backup-codes/regenerate")
+async def regenerate_backup_codes(body: TotpIn, user=Depends(get_current_user)):
+    if not user.get("two_fa") or not pyotp.TOTP(user.get("totp_secret", "")).verify(str(body.code).strip(), valid_window=1):
+        raise HTTPException(400, "Invalid authenticator code")
+    codes = gen_backup_codes(10)
+    await db.users.update_one({"_id": user["_id"]},
+        {"$set": {"backup_codes": [{"hash": hash_code(c), "used": False} for c in codes]}})
+    return {"backup_codes": codes}
 
 
 @api.post("/auth/2fa/disable")
 async def totp_disable(body: TotpIn, user=Depends(get_current_user)):
+    if is_admin_role(user.get("role")):
+        raise HTTPException(403, "Admins are required to keep two-factor authentication enabled.")
     if not user.get("two_fa") or not pyotp.TOTP(user.get("totp_secret", "")).verify(str(body.code).strip(), valid_window=1):
         raise HTTPException(400, "Invalid authenticator code")
     await db.users.update_one({"_id": user["_id"]},
-        {"$set": {"two_fa": False}, "$unset": {"totp_secret": "", "totp_pending_secret": ""}})
+        {"$set": {"two_fa": False}, "$unset": {"totp_secret": "", "totp_pending_secret": "", "backup_codes": ""}})
     await notify(str(user["_id"]), "Two-factor disabled", "Authenticator 2FA has been turned off.", "warning")
     return clean(await db.users.find_one({"_id": user["_id"]}))
 

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Outlet, NavLink, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { Logo } from "@/components/common";
+import Admin2FAGate from "@/pages/admin/Admin2FAGate";
 import {
   LayoutDashboard, Users, Package, ArrowDownToLine, ArrowUpFromLine, Percent,
   BookText, Network, LifeBuoy, ScrollText, Settings, LogOut, Menu
@@ -26,6 +27,8 @@ export default function AdminLayout() {
   const nav = useNavigate();
   const [open, setOpen] = useState(false);
   const doLogout = async () => { await logout(); nav("/login"); };
+
+  if (user && !user.two_fa) return <Admin2FAGate />;
 
   const Inner = (
     <div className="flex h-full flex-col">

@@ -7,7 +7,8 @@ import { PageHeader } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Monitor, MapPin, ShieldCheck, Shield } from "lucide-react";
+import { Monitor, MapPin, ShieldCheck, Shield, KeyRound, Copy } from "lucide-react";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 export default function Profile() {
   const { user, refresh } = useAuth();
@@ -15,6 +16,7 @@ export default function Profile() {
   const { data: sessions = [] } = useQuery({ queryKey: ["sessions"], queryFn: async () => (await api.get("/sessions")).data });
   const [setup, setSetup] = useState(null); // {otpauth_uri}
   const [code, setCode] = useState("");
+  const [backup, setBackup] = useState(null); // array of codes shown once
 
   const save = async () => {
     try { await api.put("/profile", f); await refresh(); toast.success("Profile updated"); }
@@ -25,7 +27,7 @@ export default function Profile() {
     catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
   };
   const confirm2fa = async () => {
-    try { await api.post("/auth/2fa/confirm", { code }); await refresh(); setSetup(null); setCode(""); toast.success("Two-factor authentication enabled"); }
+    try { const { data } = await api.post("/auth/2fa/confirm", { code }); await refresh(); setSetup(null); setCode(""); setBackup(data.backup_codes); toast.success("Two-factor authentication enabled"); }
     catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
   };
   const disable2fa = async () => {
@@ -97,6 +99,17 @@ export default function Profile() {
           </div>
         )}
       </div>
+
+      <Dialog open={!!backup} onOpenChange={(v) => !v && setBackup(null)}>
+        <DialogContent data-testid="backup-codes-modal">
+          <DialogHeader><DialogTitle className="flex items-center gap-2"><KeyRound size={18} /> Save your backup codes</DialogTitle></DialogHeader>
+          <p className="text-sm text-slate-500">Each code works once if you lose access to your authenticator. Store them somewhere safe — they won't be shown again.</p>
+          <div className="grid grid-cols-2 gap-2">
+            {(backup || []).map((c) => <code key={c} className="rounded bg-slate-50 px-3 py-2 text-center text-sm font-semibold tracking-wider">{c}</code>)}
+          </div>
+          <Button variant="outline" onClick={() => { navigator.clipboard.writeText((backup || []).join("\n")); toast.success("Backup codes copied"); }}><Copy size={15} className="mr-1.5" />Copy all</Button>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
