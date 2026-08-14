@@ -1,0 +1,37 @@
+{
+  "summary": "Iteration 2 backend-only tests for the 3 new features: OTP resend (demo fallback), on-chain deposit verify (demo fallback), and admin CSV/PDF exports + RBAC. Wrote /app/backend/tests/test_iter2_new_endpoints.py with 15 tests across 4 classes: TestOtpDemoFallback (2), TestDepositVerifyDemo (2), TestAdminExports (9 incl. 4x CSV parametrized, 2 PDF, unknown dataset 400, bad format 400, non-admin 403), TestRegression (dashboard + admin overview). 15/15 pass. Verified: /auth/resend-otp returns both demo email+phone codes with channels.email_live=false/sms_live=false and the returned email code successfully verifies via /auth/verify-otp; register returns demo_otp; deposit create->submit-tx->verify demo path returns status confirmed, activates an investment and posts a deposit ledger entry referencing the deposit; duplicate tx hash rejected with 400; all four CSV exports return 200 text/csv with proper header row (users starts with 'Name,Email'); users+ledger PDF exports return 200 application/pdf, %PDF magic bytes, >2KB body; unknown dataset->400, format=xlsx->400; demo-user token on /admin/export/users returns 403; regression /api/dashboard and /api/admin/overview still 200. Demo behavior for Resend/Twilio/TronGrid/Etherscan is expected (no keys configured) and is NOT flagged as a bug.",
+  "backend_issues": {
+    "critical": [],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_iter2_new_endpoints.py",
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/iter2_results.xml"
+  ],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "verify_deposit_chain demo path always returns valid=True regardless of tx_hash content — acceptable for demo but ensure production sets TRONGRID_API_KEY/ETHERSCAN_API_KEY before go-live; consider gating demo behind a DEMO_MODE flag or requiring at least a syntactically valid hash length so a stray click doesn't credit funds.",
+    "confirm_deposit_internal is not wrapped in a Mongo transaction: deposit update -> investment insert -> ledger post -> DLB post. A crash between steps can leave partial state. Add idempotency guard on investment insert keyed by deposit_id (currently only relies on status=='confirmed' check at entry).",
+    "Admin export endpoint loads up to 5,000-10,000 rows into memory and issues N+1 users.find_one calls per deposit/ledger row (see build_dataset lines 1400,1414). For >1k rows this is slow; batch-fetch users via $in query into a dict then map. PDF path truncates to rows[:500] but CSV path streams all rows fine.",
+    "reportlab imports are done inside the request handler each call — small cost, fine, but move to module top for clarity.",
+    "Content-Disposition for exports uses filename= without quotes; datasets/filenames without spaces so ok, but wrap in quotes for safety across proxies.",
+    "/auth/resend-otp has no rate limiting — a caller could spam it. Add a cooldown (e.g., 60s per user) and/or count-limit per hour to prevent abuse and (in live mode) Resend/Twilio cost blow-up.",
+    "dispatch_otps swallows send failures and silently falls back to demo mode returning codes in the response body. In live mode this could leak the code if a transient email/SMS provider outage flips channels to demo. Recommend: only include demo codes when email_configured/sms_configured are both false (i.e., true demo mode), otherwise return an error to the client."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_iter2_new_endpoints.py"
+  ],
+  "success_rate": {"backend": "100%", "frontend": "not tested (per request)"},
+  "test_credentials": "Admin admin@stableyourshield.com/Admin@12345, Demo john@stableyourshield.com/Demo@12345",
+  "seed_data_creation": "One TEST_-prefixed registered user per run (unique uuid email/phone). Two demo deposits confirmed on john@stableyourshield.com via demo verify path (creates two additional active investments + deposit ledger entries + DLB entries for sponsor). If iteration 3 needs a clean ledger, seed reset may be desirable.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Iter 2 test file: /app/backend/tests/test_iter2_new_endpoints.py. Run: python -m pytest backend/tests/test_iter2_new_endpoints.py -v. It creates deposits/investments each run on demo user — over many iterations john's dashboard totals will grow. Iter 1 test file /app/backend/tests/backend_test.py still valid. All three new features work in demo fallback because RESEND_API_KEY/TWILIO_*/TRONGRID_API_KEY/ETHERSCAN_API_KEY are intentionally empty in backend/.env.",
+  "rca of the issue": "No bugs found in iteration 2. Only a self-inflicted test assertion typo (used 'total_invested'/'team_size' vs actual 'total_investment'/'total_team') which was fixed in the test file — the API response itself is correct and unchanged from iter 1."
+}

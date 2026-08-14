@@ -10,10 +10,16 @@ import random
 import string
 import secrets
 import logging
+import asyncio
+import csv
+import io
 import requests
+import httpx
+from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional, Annotated, Any
 from fastapi import FastAPI, APIRouter, Request, HTTPException, Depends
+from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field, EmailStr, BeforeValidator, ConfigDict
@@ -202,6 +208,154 @@ async def notify(user_id, title, message, ntype="info"):
         "read": False, "created_at": now_utc()})
 
 
+# ----------------------------------------------------------------------------
+# OTP delivery (Resend email + Twilio SMS) with demo fallback
+# ----------------------------------------------------------------------------
+def email_configured():
+    return bool(os.environ.get("RESEND_API_KEY"))
+
+
+def sms_configured():
+    return all(os.environ.get(k) for k in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_PHONE_NUMBER"))
+
+
+async def send_email_otp(to_email, code):
+    if not email_configured():
+        return False
+    try:
+        import resend
+        resend.api_key = os.environ["RESEND_API_KEY"]
+        html = f"""
+        <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto">
+          <h2 style="color:#2563EB">StableYourShield verification</h2>
+          <p>Your email verification code is:</p>
+          <p style="font-size:32px;font-weight:bold;letter-spacing:6px;color:#0B1120">{code}</p>
+          <p style="color:#64748B;font-size:13px">This code expires in 10 minutes. If you did not request it, ignore this email.</p>
+        </div>"""
+        params = {"from": os.environ.get("SENDER_EMAIL", "onboarding@resend.dev"),
+                  "to": [to_email], "subject": "Your StableYourShield verification code", "html": html}
+        await asyncio.to_thread(resend.Emails.send, params)
+        return True
+    except Exception as e:
+        logger.error(f"Resend email failed: {e}")
+        return False
+
+
+async def send_sms_otp(to_phone, code):
+    if not sms_configured():
+        return False
+    try:
+        from twilio.rest import Client as TwilioClient
+        tclient = TwilioClient(os.environ["TWILIO_ACCOUNT_SID"], os.environ["TWILIO_AUTH_TOKEN"])
+        await asyncio.to_thread(
+            lambda: tclient.messages.create(
+                body=f"Your StableYourShield verification code is {code}. It expires in 10 minutes.",
+                from_=os.environ["TWILIO_PHONE_NUMBER"], to=to_phone))
+        return True
+    except Exception as e:
+        logger.error(f"Twilio SMS failed: {e}")
+        return False
+
+
+async def dispatch_otps(user, email_code, phone_code):
+    """Send OTPs via real channels when configured. Codes are ONLY returned (demo mode)
+    for a channel that is NOT configured. If a channel is configured but sending fails,
+    the code is never leaked to the client."""
+    demo = {}
+    # email
+    if user.get("email"):
+        if email_configured():
+            await send_email_otp(user["email"], email_code)  # live: never leak code
+        else:
+            demo["email"] = email_code
+    # phone
+    if user.get("phone"):
+        if sms_configured():
+            await send_sms_otp(user["phone"], phone_code)
+        else:
+            demo["phone"] = phone_code
+    return demo
+
+
+# ----------------------------------------------------------------------------
+# On-chain deposit verification (TronGrid / Etherscan) with demo fallback
+# ----------------------------------------------------------------------------
+def chain_configured(network):
+    n = (network or "").lower()
+    if "tron" in n or "trc" in n:
+        return bool(os.environ.get("TRONGRID_API_KEY"))
+    if "eth" in n or "erc" in n:
+        return bool(os.environ.get("ETHERSCAN_API_KEY"))
+    return False
+
+
+async def verify_tron_tx(tx_hash, destination, expected_amount, token="USDT"):
+    key = os.environ["TRONGRID_API_KEY"]
+    base = "https://api.trongrid.io"
+    contract = os.environ.get("TRON_USDT_CONTRACT", "").lower()
+    headers = {"TRON-PRO-API-KEY": key}
+    min_conf = int(os.environ.get("MIN_CONFIRMATIONS", "12"))
+    async with httpx.AsyncClient(timeout=15) as c:
+        er = await c.get(f"{base}/v1/transactions/{tx_hash}/events", params={"only_confirmed": "true"}, headers=headers)
+        events = er.json().get("data", [])
+        matched = None
+        for e in events:
+            r = e.get("result", {})
+            if (e.get("event_name") == "Transfer" and e.get("contract_address", "").lower() == contract):
+                matched = (e, r)
+                break
+        if not matched:
+            return {"valid": False, "status": "under_review", "reason": "No matching TRC20 transfer found"}
+        e, r = matched
+        amount = Decimal(int(r.get("value", 0))) / Decimal(10 ** 6)
+        block = int(e.get("block_number", 0))
+        br = await c.post(f"{base}/walletsolidity/getnowblock", json={}, headers=headers)
+        latest = int(br.json()["block_header"]["raw_data"]["number"])
+        conf = max(0, latest - block + 1)
+        ok = amount >= Decimal(str(expected_amount)) and conf >= min_conf
+        return {"valid": ok, "status": "confirmed" if ok else "confirming",
+                "received_amount": float(amount), "block_number": block, "confirmations": conf,
+                "sender_address": str(r.get("from", ""))}
+
+
+async def verify_eth_tx(tx_hash, destination, expected_amount, token="USDT"):
+    key = os.environ["ETHERSCAN_API_KEY"]
+    contract = (os.environ.get(f"ETH_{token}_CONTRACT", "")).lower()
+    base = "https://api.etherscan.io/v2/api"
+    common = {"chainid": os.environ.get("ETHERSCAN_CHAIN_ID", "1"), "apikey": key}
+    min_conf = int(os.environ.get("MIN_CONFIRMATIONS", "12"))
+    async with httpx.AsyncClient(timeout=15) as c:
+        p = {**common, "module": "account", "action": "tokentx", "address": destination,
+             "contractaddress": contract, "page": 1, "offset": 100, "sort": "desc"}
+        rows = (await c.get(base, params=p)).json().get("result", [])
+        row = next((x for x in rows if x.get("hash", "").lower() == tx_hash.lower()), None)
+        if not row:
+            return {"valid": False, "status": "under_review", "reason": "Transfer not found on Etherscan"}
+        dec = int(row.get("tokenDecimal", 6))
+        amount = Decimal(row["value"]) / Decimal(10 ** dec)
+        conf = int(row.get("confirmations", 0))
+        ok = amount >= Decimal(str(expected_amount)) and conf >= min_conf
+        return {"valid": ok, "status": "confirmed" if ok else "confirming",
+                "received_amount": float(amount), "block_number": int(row.get("blockNumber", 0)),
+                "confirmations": conf, "sender_address": row.get("from", "")}
+
+
+async def verify_deposit_chain(dep):
+    """Returns dict with valid/status. Uses real chain APIs when configured, else demo auto-confirm."""
+    network = dep.get("network", "")
+    if not chain_configured(network):
+        return {"valid": True, "status": "confirmed", "received_amount": dep["amount"],
+                "block_number": None, "confirmations": 20, "sender_address": "", "demo": True}
+    try:
+        if "tron" in network.lower() or "trc" in network.lower():
+            return await verify_tron_tx(dep["tx_hash"], dep["destination_address"], dep["amount"], dep.get("currency", "USDT"))
+        return await verify_eth_tx(dep["tx_hash"], dep["destination_address"], dep["amount"], dep.get("currency", "USDT"))
+    except Exception as e:
+        logger.error(f"Chain verify error: {e}")
+        return {"valid": False, "status": "under_review", "reason": "Verification service error"}
+
+
+
 async def audit(admin, action, target="", old=None, new=None, ip=""):
     await db.audit_logs.insert_one({
         "admin_id": str(admin["_id"]), "admin_name": admin.get("name"),
@@ -349,14 +503,15 @@ async def register(body: RegisterIn):
     res = await db.users.insert_one(doc)
     uid = str(res.inserted_id)
     await get_wallet(uid)
-    # generate OTPs (simulated: returned for demo)
+    # generate OTPs and dispatch via real channels when configured
     email_otp, phone_otp = gen_otp(), gen_otp()
     await db.otps.insert_one({"user_id": uid, "email_code": email_otp, "phone_code": phone_otp,
                               "expires_at": now_utc() + timedelta(minutes=10)})
     await notify(uid, "Welcome to StableYourShield", "Please verify your email and phone to activate your account.", "info")
-    token = create_token(uid, "user")
     user = await db.users.find_one({"_id": res.inserted_id})
-    return {"token": token, "user": clean(user), "demo_otp": {"email": email_otp, "phone": phone_otp}}
+    demo = await dispatch_otps(user, email_otp, phone_otp)
+    token = create_token(uid, "user")
+    return {"token": token, "user": clean(user), "demo_otp": demo}
 
 
 @api.post("/auth/login")
@@ -451,9 +606,11 @@ async def resend_otp(user=Depends(get_current_user)):
     await db.otps.update_one({"user_id": uid},
         {"$set": {"email_code": email_otp, "phone_code": phone_otp,
                   "expires_at": now_utc() + timedelta(minutes=10)}}, upsert=True)
-    # Real send via Resend/Twilio when keys configured; else simulated demo return
-    return {"demo_otp": {"email": email_otp, "phone": phone_otp},
-            "message": "OTP sent (demo mode shows codes on screen)."}
+    demo = await dispatch_otps(user, email_otp, phone_otp)
+    live = (not demo.get("email")) or (not demo.get("phone"))
+    msg = "Verification codes sent." if live else "OTP sent (demo mode shows codes on screen)."
+    return {"demo_otp": demo, "message": msg,
+            "channels": {"email_live": email_configured(), "sms_live": sms_configured()}}
 
 
 # ----------------------------------------------------------------------------
@@ -606,13 +763,29 @@ async def confirm_deposit_internal(dep, admin_name="system"):
 
 @api.post("/deposits/{did}/verify")
 async def verify_deposit_onchain(did: str, user=Depends(require_active)):
-    """Simulated on-chain verification (auto-confirms if tx hash submitted). Real API plugs in here."""
+    """On-chain verification via TronGrid/Etherscan when configured; demo auto-confirm otherwise."""
     dep = await db.deposits.find_one({"_id": oid(did), "user_id": str(user["_id"])})
     if not dep:
         raise HTTPException(404, "Deposit not found")
     if not dep.get("tx_hash"):
         raise HTTPException(400, "Submit a transaction hash first")
-    await confirm_deposit_internal(dep)
+    if dep.get("status") == "confirmed":
+        return clean(dep)
+    result = await verify_deposit_chain(dep)
+    # persist chain metadata
+    await db.deposits.update_one({"_id": oid(did)}, {"$set": {
+        "confirmations": result.get("confirmations", dep.get("confirmations", 0)),
+        "block_number": result.get("block_number"),
+        "sender_address": result.get("sender_address", ""),
+        "received_amount": result.get("received_amount", 0.0),
+    }})
+    if result.get("valid"):
+        dep = await db.deposits.find_one({"_id": oid(did)})
+        await confirm_deposit_internal(dep)
+    else:
+        await db.deposits.update_one({"_id": oid(did)}, {"$set": {"status": result.get("status", "confirming")}})
+        await notify(str(user["_id"]), "Payment detected",
+                     result.get("reason", "Awaiting blockchain confirmations."), "info")
     return clean(await db.deposits.find_one({"_id": oid(did)}))
 
 
@@ -1211,6 +1384,88 @@ async def admin_tickets(admin=Depends(require_admin)):
 async def admin_audit_logs(admin=Depends(require_admin)):
     ls = await db.audit_logs.find({}).sort("created_at", -1).to_list(1000)
     return [clean(l) for l in ls]
+
+
+# ----------------------------------------------------------------------------
+# REPORTS / EXPORT (CSV + PDF)
+# ----------------------------------------------------------------------------
+async def build_dataset(dataset):
+    if dataset == "users":
+        rows = await db.users.find({"role": "user"}).sort("created_at", -1).to_list(5000)
+        cols = ["name", "email", "phone", "status", "referral_code", "created_at"]
+        data = []
+        for u in rows:
+            w = await db.wallets.find_one({"user_id": str(u["_id"])}) or {}
+            data.append([u.get("name"), u.get("email"), u.get("phone"), u.get("status"),
+                         u.get("referral_code"), str(u.get("created_at"))[:19],
+                         money(w.get("total_invested", 0)), money(w.get("available", 0))])
+        return ["Name", "Email", "Phone", "Status", "Referral", "Joined", "Invested", "Available"], data
+    if dataset == "deposits":
+        rows = await db.deposits.find({}).sort("created_at", -1).to_list(5000)
+        data = []
+        for d in rows:
+            u = await db.users.find_one({"_id": ObjectId(d["user_id"])})
+            data.append([u.get("name") if u else "?", d.get("package_name"), money(d.get("amount")),
+                         d.get("currency"), d.get("network"), d.get("tx_hash", "")[:20], d.get("status"),
+                         str(d.get("created_at"))[:19]])
+        return ["User", "Package", "Amount", "Currency", "Network", "Tx Hash", "Status", "Date"], data
+    if dataset == "withdrawals":
+        rows = await db.withdrawals.find({}).sort("created_at", -1).to_list(5000)
+        data = [[w.get("user_name"), money(w.get("amount")), money(w.get("fee")), w.get("currency"),
+                 w.get("network"), w.get("wallet_address", "")[:20], w.get("status"), str(w.get("created_at"))[:19]]
+                for w in rows]
+        return ["User", "Amount", "Fee", "Currency", "Network", "Wallet", "Status", "Date"], data
+    if dataset == "ledger":
+        rows = await db.ledger.find({}).sort("created_at", -1).to_list(10000)
+        data = []
+        for l in rows:
+            u = await db.users.find_one({"_id": ObjectId(l["user_id"])})
+            data.append([str(l.get("created_at"))[:19], u.get("name") if u else "?", l.get("type"),
+                         money(l.get("amount")), money(l.get("new_balance")), l.get("created_by"), l.get("reason", "")[:40]])
+        return ["Date", "User", "Type", "Amount", "Balance", "By", "Reason"], data
+    raise HTTPException(400, "Unknown dataset")
+
+
+@api.get("/admin/export/{dataset}")
+async def export_data(dataset: str, format: str = "csv", admin=Depends(require_admin)):
+    headers, rows = await build_dataset(dataset)
+    fname = f"stableyourshield_{dataset}_{now_utc().strftime('%Y%m%d')}"
+    if format == "csv":
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(headers)
+        w.writerows(rows)
+        buf.seek(0)
+        return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={fname}.csv"})
+    if format == "pdf":
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib import colors
+        from reportlab.lib.units import mm
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+        from reportlab.lib.styles import getSampleStyleSheet
+        buf = io.BytesIO()
+        doc = SimpleDocTemplate(buf, pagesize=landscape(A4), topMargin=15 * mm, bottomMargin=12 * mm)
+        styles = getSampleStyleSheet()
+        elems = [Paragraph(f"StableYourShield — {dataset.title()} Report", styles["Title"]),
+                 Paragraph(f"Generated {now_utc().strftime('%Y-%m-%d %H:%M UTC')} · {len(rows)} records", styles["Normal"]),
+                 Spacer(1, 8)]
+        table_data = [headers] + [[str(c) for c in r] for r in rows[:500]]
+        t = Table(table_data, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0B1120")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTSIZE", (0, 0), (-1, -1), 7),
+            ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F1F5F9")]),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        elems.append(t)
+        doc.build(elems)
+        buf.seek(0)
+        return StreamingResponse(buf, media_type="application/pdf",
+            headers={"Content-Disposition": f"attachment; filename={fname}.pdf"})
+    raise HTTPException(400, "format must be csv or pdf")
 
 
 @api.get("/")

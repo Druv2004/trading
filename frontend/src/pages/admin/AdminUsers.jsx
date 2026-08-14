@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import api, { money, shortDate, formatApiError } from "@/lib/api";
-import { PageHeader, StatusBadge, Empty } from "@/components/common";
+import { PageHeader, StatusBadge, Empty, ExportButtons } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -30,7 +30,7 @@ export default function AdminUsers() {
 
   return (
     <div className="space-y-6" data-testid="admin-users">
-      <PageHeader title="User Management" subtitle="Search, review and manage all users" />
+      <PageHeader title="User Management" subtitle="Search, review and manage all users" action={<ExportButtons dataset="users" />} />
       <div className="relative max-w-md"><Search size={16} className="absolute left-3 top-3 text-slate-400" /><Input className="pl-9" placeholder="Search name, email, phone, referral code" value={q} onChange={(e) => setQ(e.target.value)} data-testid="user-search" /></div>
       {users.length === 0 ? <Empty>No users found.</Empty> : (
         <div className="sys-card overflow-x-auto">

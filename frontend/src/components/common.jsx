@@ -1,6 +1,7 @@
 import React from "react";
-import { LOGO_URL } from "@/lib/api";
-import { AlertTriangle } from "lucide-react";
+import { LOGO_URL, downloadExport } from "@/lib/api";
+import { AlertTriangle, Download } from "lucide-react";
+import { toast } from "sonner";
 
 export const DISCLAIMER =
   "Investment/trading returns are not guaranteed and may vary. Past performance does not guarantee future results.";
@@ -85,4 +86,21 @@ export function PageHeader({ title, subtitle, action }) {
 
 export function Empty({ children }) {
   return <div className="grid place-items-center rounded-xl border border-dashed border-slate-200 bg-white py-14 text-sm text-slate-400">{children}</div>;
+}
+
+export function ExportButtons({ dataset }) {
+  const go = async (fmt) => {
+    try { await downloadExport(dataset, fmt); toast.success(`${fmt.toUpperCase()} exported`); }
+    catch { toast.error("Export failed"); }
+  };
+  return (
+    <div className="flex gap-2">
+      <button onClick={() => go("csv")} data-testid={`export-${dataset}-csv`} className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50">
+        <Download size={15} /> CSV
+      </button>
+      <button onClick={() => go("pdf")} data-testid={`export-${dataset}-pdf`} className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50">
+        <Download size={15} /> PDF
+      </button>
+    </div>
+  );
 }

@@ -26,4 +26,16 @@ export const money = (n) =>
 
 export const shortDate = (s) => (s ? new Date(s).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "—");
 
+export async function downloadExport(dataset, format) {
+  const res = await api.get(`/admin/export/${dataset}?format=${format}`, { responseType: "blob" });
+  const url = window.URL.createObjectURL(new Blob([res.data]));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `stableyourshield_${dataset}.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
+}
+
 export default api;

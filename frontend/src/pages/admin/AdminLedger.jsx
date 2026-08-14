@@ -1,7 +1,7 @@
 import React from "react";
 import { useQuery } from "@tanstack/react-query";
 import api, { money, shortDate } from "@/lib/api";
-import { PageHeader, Empty } from "@/components/common";
+import { PageHeader, Empty, ExportButtons } from "@/components/common";
 
 const LABEL = { deposit: "Deposit", return_credit: "Return Credit", direct_lead_bonus: "Direct Bonus", team_bonus: "Team Income", royalty: "Royalty", rank_reward: "Rank Reward", withdrawal: "Withdrawal", admin_credit: "Admin Credit", admin_debit: "Admin Debit" };
 
@@ -9,7 +9,7 @@ export default function AdminLedger() {
   const { data: ls = [] } = useQuery({ queryKey: ["admin-ledger"], queryFn: async () => (await api.get("/admin/ledger")).data });
   return (
     <div className="space-y-6" data-testid="admin-ledger">
-      <PageHeader title="Financial Ledger" subtitle="Immutable record of every balance change" />
+      <PageHeader title="Financial Ledger" subtitle="Immutable record of every balance change" action={<ExportButtons dataset="ledger" />} />
       {ls.length === 0 ? <Empty>No ledger entries.</Empty> : (
         <div className="sys-card overflow-x-auto">
           <table className="w-full text-sm">

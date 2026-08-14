@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import api, { money, shortDate, formatApiError } from "@/lib/api";
-import { PageHeader, StatusBadge, Empty } from "@/components/common";
+import { PageHeader, StatusBadge, Empty, ExportButtons } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
@@ -26,7 +26,7 @@ export default function AdminWithdrawals() {
 
   return (
     <div className="space-y-6" data-testid="admin-withdrawals">
-      <PageHeader title="Withdrawal Management" subtitle="Review, approve and process payouts" />
+      <PageHeader title="Withdrawal Management" subtitle="Review, approve and process payouts" action={<ExportButtons dataset="withdrawals" />} />
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="flex-wrap">{TABS.map((t) => <TabsTrigger key={t} value={t} data-testid={`wd-tab-${t}`} className="capitalize">{t.replace("_", " ")}</TabsTrigger>)}</TabsList>
       </Tabs>

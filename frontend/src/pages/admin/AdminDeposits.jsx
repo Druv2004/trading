@@ -2,7 +2,7 @@ import React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import api, { money, shortDate, formatApiError } from "@/lib/api";
-import { PageHeader, StatusBadge, Empty } from "@/components/common";
+import { PageHeader, StatusBadge, Empty, ExportButtons } from "@/components/common";
 import { Button } from "@/components/ui/button";
 
 export default function AdminDeposits() {
@@ -19,7 +19,7 @@ export default function AdminDeposits() {
 
   return (
     <div className="space-y-6" data-testid="admin-deposits">
-      <PageHeader title="Deposit Management" subtitle="Review and confirm crypto deposits" />
+      <PageHeader title="Deposit Management" subtitle="Review and confirm crypto deposits" action={<ExportButtons dataset="deposits" />} />
       {deps.length === 0 ? <Empty>No deposits.</Empty> : (
         <div className="sys-card overflow-x-auto">
           <table className="w-full text-sm">

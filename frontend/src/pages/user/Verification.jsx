@@ -13,7 +13,7 @@ export default function Verification() {
   const [demo, setDemo] = useState(null);
 
   const resend = async () => {
-    try { const { data } = await api.post("/auth/resend-otp"); setDemo(data.demo_otp); toast.success("OTP sent (demo codes shown below)"); }
+    try { const { data } = await api.post("/auth/resend-otp"); setDemo(data.demo_otp || {}); toast.success(data.message || "Codes sent"); }
     catch (e) { toast.error(formatApiError(e.response?.data?.detail)); }
   };
   const verify = async (channel) => {
@@ -42,7 +42,8 @@ export default function Verification() {
     <div className="space-y-6" data-testid="user-verification">
       <PageHeader title="Verification" subtitle="Verify your email and phone to fully activate your account"
         action={<Button variant="outline" onClick={resend} data-testid="resend-otp">Send / resend codes</Button>} />
-      {demo && <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800" data-testid="demo-otp-box">Demo mode — Email OTP: <b className="mono">{demo.email}</b> · Phone OTP: <b className="mono">{demo.phone}</b></div>}
+      {demo && (demo.email || demo.phone) && <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800" data-testid="demo-otp-box">Demo mode — {demo.email && <>Email OTP: <b className="mono">{demo.email}</b> </>}{demo.phone && <>· Phone OTP: <b className="mono">{demo.phone}</b></>}</div>}
+      {demo && !demo.email && !demo.phone && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">Verification codes have been sent to your email and phone.</div>}
       <div className="grid gap-4 sm:grid-cols-2">
         <Card channel="email" Icon={Mail} verified={user?.email_verified} value={user?.email} />
         <Card channel="phone" Icon={Phone} verified={user?.phone_verified} value={user?.phone} />
