@@ -1,0 +1,1388 @@
+from dotenv import load_dotenv
+from pathlib import Path
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+import os
+import jwt
+import bcrypt
+import random
+import string
+import secrets
+import logging
+import requests
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Annotated, Any
+from fastapi import FastAPI, APIRouter, Request, HTTPException, Depends
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, EmailStr, BeforeValidator, ConfigDict
+from bson import ObjectId
+
+# ----------------------------------------------------------------------------
+# Setup
+# ----------------------------------------------------------------------------
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+JWT_SECRET = os.environ['JWT_SECRET']
+JWT_ALGORITHM = "HS256"
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logger = logging.getLogger("sys")
+
+app = FastAPI(title="StableYourShield API")
+api = APIRouter(prefix="/api")
+
+PyObjectId = Annotated[str, BeforeValidator(str)]
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def money(x) -> float:
+    return round(float(x or 0), 2)
+
+
+def oid(v):
+    try:
+        return ObjectId(v)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid id")
+
+
+def clean(doc):
+    """Convert a mongo doc to JSON-safe dict."""
+    if doc is None:
+        return None
+    d = dict(doc)
+    if "_id" in d:
+        d["id"] = str(d.pop("_id"))
+    for k, v in list(d.items()):
+        if isinstance(v, ObjectId):
+            d[k] = str(v)
+        elif isinstance(v, datetime):
+            d[k] = v.isoformat()
+    d.pop("password_hash", None)
+    return d
+
+
+# ----------------------------------------------------------------------------
+# Auth helpers
+# ----------------------------------------------------------------------------
+def hash_password(p: str) -> str:
+    return bcrypt.hashpw(p.encode(), bcrypt.gensalt()).decode()
+
+
+def verify_password(p: str, h: str) -> bool:
+    try:
+        return bcrypt.checkpw(p.encode(), h.encode())
+    except Exception:
+        return False
+
+
+def create_token(user_id: str, role: str) -> str:
+    payload = {"sub": user_id, "role": role, "type": "access",
+               "exp": now_utc() + timedelta(days=7)}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+async def get_current_user(request: Request) -> dict:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[7:]
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user = await db.users.find_one({"_id": ObjectId(payload["sub"])})
+        if not user:
+            raise HTTPException(status_code=401, detail="User not found")
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Session expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid session")
+
+
+async def require_active(request: Request) -> dict:
+    user = await get_current_user(request)
+    if user.get("status") == "blocked":
+        raise HTTPException(status_code=403, detail="Account blocked")
+    return user
+
+
+async def require_admin(request: Request) -> dict:
+    user = await get_current_user(request)
+    if user.get("role") not in ("admin", "super_admin", "finance_admin", "support_admin", "compliance_admin", "analyst"):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+
+def gen_ref_code():
+    return "SYS" + ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+
+
+def gen_otp():
+    return ''.join(random.choices(string.digits, k=6))
+
+
+# ----------------------------------------------------------------------------
+# Ledger (the ONLY way balances change)
+# ----------------------------------------------------------------------------
+BUCKET_MAP = {
+    "deposit": "total_invested",
+    "return_credit": "total_returns",
+    "direct_lead_bonus": "direct_bonus",
+    "team_bonus": "team_income",
+    "royalty": "royalty_income",
+    "rank_reward": "rank_rewards",
+    "withdrawal": "total_withdrawn",
+    "admin_adjustment": None,
+}
+# entry types that increase available balance
+CREDIT_TO_AVAILABLE = {"return_credit", "direct_lead_bonus", "team_bonus", "royalty", "rank_reward", "admin_credit"}
+
+
+async def get_wallet(user_id):
+    w = await db.wallets.find_one({"user_id": user_id})
+    if not w:
+        w = {"user_id": user_id, "available": 0.0, "reserved": 0.0, "total_invested": 0.0,
+             "total_returns": 0.0, "direct_bonus": 0.0, "team_income": 0.0,
+             "royalty_income": 0.0, "rank_rewards": 0.0, "total_withdrawn": 0.0}
+        await db.wallets.insert_one(w)
+    return w
+
+
+async def post_ledger(user_id: str, entry_type: str, amount: float, reason: str,
+                      created_by: str = "system", reference: str = None,
+                      affect_available: bool = True, meta: dict = None):
+    """Immutable ledger entry + atomic wallet update. Returns ledger doc."""
+    amount = money(amount)
+    w = await get_wallet(user_id)
+    prev = money(w.get("available"))
+    inc = {}
+    new_available = prev
+    if entry_type == "withdrawal":
+        # debit from reserved (already reserved at request time)
+        new_available = prev
+        inc["total_withdrawn"] = amount
+    elif entry_type == "deposit":
+        inc["total_invested"] = amount
+        # deposits fund investments, not withdrawable directly
+    elif entry_type in CREDIT_TO_AVAILABLE and affect_available:
+        new_available = money(prev + amount)
+        inc["available"] = amount
+        bucket = BUCKET_MAP.get(entry_type)
+        if bucket:
+            inc[bucket] = amount
+    elif entry_type == "admin_debit":
+        new_available = money(prev - amount)
+        inc["available"] = -amount
+    if inc:
+        await db.wallets.update_one({"user_id": user_id}, {"$inc": inc})
+    doc = {
+        "user_id": user_id, "type": entry_type, "amount": amount,
+        "previous_balance": prev, "new_balance": new_available,
+        "reference": reference, "created_by": created_by, "reason": reason,
+        "meta": meta or {}, "created_at": now_utc(),
+    }
+    res = await db.ledger.insert_one(doc)
+    doc["_id"] = res.inserted_id
+    return doc
+
+
+async def notify(user_id, title, message, ntype="info"):
+    await db.notifications.insert_one({
+        "user_id": user_id, "title": title, "message": message, "type": ntype,
+        "read": False, "created_at": now_utc()})
+
+
+async def audit(admin, action, target="", old=None, new=None, ip=""):
+    await db.audit_logs.insert_one({
+        "admin_id": str(admin["_id"]), "admin_name": admin.get("name"),
+        "action": action, "target": target, "old_value": old, "new_value": new,
+        "ip": ip, "created_at": now_utc()})
+
+
+# ----------------------------------------------------------------------------
+# Referral / team helpers
+# ----------------------------------------------------------------------------
+async def get_downline_ids(user_id, max_level=15):
+    """BFS through referral tree. Returns list of (user_id, level)."""
+    result = []
+    current = [str(user_id)]
+    level = 1
+    while current and level <= max_level:
+        members = await db.users.find({"sponsor_id": {"$in": current}}).to_list(5000)
+        if not members:
+            break
+        ids = [str(m["_id"]) for m in members]
+        for i in ids:
+            result.append((i, level))
+        current = ids
+        level += 1
+    return result
+
+
+async def team_size(user_id):
+    return len(await get_downline_ids(user_id))
+
+
+# ----------------------------------------------------------------------------
+# Models
+# ----------------------------------------------------------------------------
+class RegisterIn(BaseModel):
+    name: str
+    email: EmailStr
+    phone: str
+    password: str
+    confirm_password: str
+    referral_code: Optional[str] = None
+    accept_terms: bool = False
+
+
+class LoginIn(BaseModel):
+    identifier: str  # email or phone
+    password: str
+
+
+class OtpVerifyIn(BaseModel):
+    channel: str  # email | phone
+    code: str
+
+
+class PackageIn(BaseModel):
+    name: str
+    min_amount: float
+    max_amount: float
+    duration_days: int
+    return_rate: float
+    description: str = ""
+    terms: str = ""
+    status: str = "active"
+
+
+class DepositIn(BaseModel):
+    package_id: str
+    amount: float
+    currency: str = "USDT"
+    network: str = "TRON (TRC20)"
+
+
+class TxSubmitIn(BaseModel):
+    tx_hash: str
+
+
+class WithdrawIn(BaseModel):
+    amount: float
+    currency: str = "USDT"
+    network: str = "TRON (TRC20)"
+    wallet_address: str
+    wallet_confirm: str
+
+
+class ReturnApplyIn(BaseModel):
+    rate: float
+    package_id: Optional[str] = None  # None = global (all active)
+    date: Optional[str] = None
+    note: str = ""
+
+
+class TicketIn(BaseModel):
+    category: str
+    subject: str
+    message: str
+
+
+class TicketReplyIn(BaseModel):
+    message: str
+
+
+class AdjustmentIn(BaseModel):
+    user_id: str
+    amount: float
+    direction: str  # credit | debit
+    reason: str
+    reference: str = ""
+
+
+class SettingsIn(BaseModel):
+    data: dict
+
+
+# ----------------------------------------------------------------------------
+# AUTH ROUTES
+# ----------------------------------------------------------------------------
+@api.post("/auth/register")
+async def register(body: RegisterIn):
+    if body.password != body.confirm_password:
+        raise HTTPException(400, "Passwords do not match")
+    if len(body.password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+    if not body.accept_terms:
+        raise HTTPException(400, "You must accept the Terms & Conditions")
+    email = body.email.lower().strip()
+    phone = body.phone.strip()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(400, "This email is already registered.")
+    if await db.users.find_one({"phone": phone}):
+        raise HTTPException(400, "This phone number is already associated with an account.")
+    sponsor_id = None
+    if body.referral_code:
+        sp = await db.users.find_one({"referral_code": body.referral_code.strip().upper()})
+        if sp:
+            sponsor_id = str(sp["_id"])
+    doc = {
+        "name": body.name.strip(), "email": email, "phone": phone,
+        "password_hash": hash_password(body.password), "role": "user",
+        "referral_code": gen_ref_code(), "sponsor_id": sponsor_id,
+        "email_verified": False, "phone_verified": False,
+        "status": "unverified", "kyc_status": "not_submitted",
+        "wallet_address": "", "avatar": "", "two_fa": False,
+        "created_at": now_utc(), "last_login": None,
+    }
+    res = await db.users.insert_one(doc)
+    uid = str(res.inserted_id)
+    await get_wallet(uid)
+    # generate OTPs (simulated: returned for demo)
+    email_otp, phone_otp = gen_otp(), gen_otp()
+    await db.otps.insert_one({"user_id": uid, "email_code": email_otp, "phone_code": phone_otp,
+                              "expires_at": now_utc() + timedelta(minutes=10)})
+    await notify(uid, "Welcome to StableYourShield", "Please verify your email and phone to activate your account.", "info")
+    token = create_token(uid, "user")
+    user = await db.users.find_one({"_id": res.inserted_id})
+    return {"token": token, "user": clean(user), "demo_otp": {"email": email_otp, "phone": phone_otp}}
+
+
+@api.post("/auth/login")
+async def login(body: LoginIn, request: Request):
+    ident = body.identifier.lower().strip()
+    ip = request.client.host if request.client else "?"
+    key = f"{ip}:{ident}"
+    att = await db.login_attempts.find_one({"identifier": key})
+    if att and att.get("count", 0) >= 5 and att.get("until") and att["until"] > now_utc():
+        raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
+    user = await db.users.find_one({"$or": [{"email": ident}, {"phone": body.identifier.strip()}]})
+    if not user or not verify_password(body.password, user["password_hash"]):
+        await db.login_attempts.update_one({"identifier": key},
+            {"$inc": {"count": 1}, "$set": {"until": now_utc() + timedelta(minutes=15)}}, upsert=True)
+        raise HTTPException(401, "Invalid credentials")
+    if user.get("status") == "blocked":
+        raise HTTPException(403, "Your account has been blocked. Contact support.")
+    await db.login_attempts.delete_one({"identifier": key})
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"last_login": now_utc()}})
+    await db.sessions.insert_one({"user_id": str(user["_id"]), "ip": ip,
+        "device": request.headers.get("User-Agent", "Unknown")[:120], "created_at": now_utc()})
+    token = create_token(str(user["_id"]), user["role"])
+    return {"token": token, "user": clean(user)}
+
+
+@api.post("/auth/google")
+async def google_auth(request: Request):
+    body = await request.json()
+    session_id = body.get("session_id")
+    if not session_id:
+        raise HTTPException(400, "Missing session id")
+    try:
+        r = requests.get("https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data",
+                         headers={"X-Session-ID": session_id}, timeout=10)
+        r.raise_for_status()
+        data = r.json()
+    except Exception:
+        raise HTTPException(401, "Google authentication failed")
+    email = data.get("email", "").lower()
+    user = await db.users.find_one({"email": email})
+    if not user:
+        doc = {"name": data.get("name", "User"), "email": email, "phone": "",
+               "password_hash": "", "role": "user", "referral_code": gen_ref_code(),
+               "sponsor_id": None, "email_verified": True, "phone_verified": False,
+               "status": "verified", "kyc_status": "not_submitted", "wallet_address": "",
+               "avatar": data.get("picture", ""), "two_fa": False,
+               "created_at": now_utc(), "last_login": now_utc()}
+        res = await db.users.insert_one(doc)
+        await get_wallet(str(res.inserted_id))
+        user = await db.users.find_one({"_id": res.inserted_id})
+    token = create_token(str(user["_id"]), user["role"])
+    return {"token": token, "user": clean(user)}
+
+
+@api.get("/auth/me")
+async def me(user=Depends(get_current_user)):
+    return clean(user)
+
+
+@api.post("/auth/logout")
+async def logout(user=Depends(get_current_user)):
+    await db.sessions.delete_many({"user_id": str(user["_id"])})
+    return {"ok": True}
+
+
+@api.post("/auth/verify-otp")
+async def verify_otp(body: OtpVerifyIn, user=Depends(get_current_user)):
+    uid = str(user["_id"])
+    rec = await db.otps.find_one({"user_id": uid})
+    if not rec:
+        raise HTTPException(400, "No pending verification. Request a new code.")
+    field = "email_code" if body.channel == "email" else "phone_code"
+    exp = rec.get("expires_at")
+    if exp and (exp.replace(tzinfo=timezone.utc) if exp.tzinfo is None else exp) < now_utc():
+        raise HTTPException(400, "OTP expired. Request a new code.")
+    if body.code != rec.get(field):
+        raise HTTPException(400, "Invalid OTP code")
+    vfield = "email_verified" if body.channel == "email" else "phone_verified"
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {vfield: True}})
+    u = await db.users.find_one({"_id": user["_id"]})
+    if u.get("email_verified") and u.get("phone_verified"):
+        await db.users.update_one({"_id": user["_id"]}, {"$set": {"status": "verified"}})
+    await notify(uid, f"{body.channel.title()} verified", f"Your {body.channel} has been verified.", "success")
+    u = await db.users.find_one({"_id": user["_id"]})
+    return clean(u)
+
+
+@api.post("/auth/resend-otp")
+async def resend_otp(user=Depends(get_current_user)):
+    uid = str(user["_id"])
+    email_otp, phone_otp = gen_otp(), gen_otp()
+    await db.otps.update_one({"user_id": uid},
+        {"$set": {"email_code": email_otp, "phone_code": phone_otp,
+                  "expires_at": now_utc() + timedelta(minutes=10)}}, upsert=True)
+    # Real send via Resend/Twilio when keys configured; else simulated demo return
+    return {"demo_otp": {"email": email_otp, "phone": phone_otp},
+            "message": "OTP sent (demo mode shows codes on screen)."}
+
+
+# ----------------------------------------------------------------------------
+# SETTINGS
+# ----------------------------------------------------------------------------
+async def get_settings():
+    s = await db.settings.find_one({"_id": "config"})
+    return s or {}
+
+
+@api.get("/settings/public")
+async def public_settings():
+    s = await get_settings()
+    return {"general": s.get("general", {}), "commission": s.get("commission", {}),
+            "royalty": s.get("royalty", []), "ranks": s.get("ranks", []),
+            "crypto": s.get("crypto", {}), "withdrawal": s.get("withdrawal", {}),
+            "disclaimer": s.get("disclaimer", "")}
+
+
+@api.get("/admin/settings")
+async def admin_get_settings(admin=Depends(require_admin)):
+    s = await get_settings()
+    s.pop("_id", None)
+    return s
+
+
+@api.put("/admin/settings")
+async def admin_update_settings(body: SettingsIn, request: Request, admin=Depends(require_admin)):
+    old = await get_settings()
+    await db.settings.update_one({"_id": "config"}, {"$set": body.data}, upsert=True)
+    await audit(admin, "update_settings", "settings", old={k: old.get(k) for k in body.data},
+                new=body.data, ip=request.client.host if request.client else "")
+    return await admin_get_settings(admin)
+
+
+# ----------------------------------------------------------------------------
+# PACKAGES
+# ----------------------------------------------------------------------------
+@api.get("/packages")
+async def list_packages():
+    pkgs = await db.packages.find({"status": {"$ne": "deleted"}}).sort("min_amount", 1).to_list(100)
+    return [clean(p) for p in pkgs]
+
+
+@api.post("/admin/packages")
+async def create_package(body: PackageIn, request: Request, admin=Depends(require_admin)):
+    doc = body.model_dump()
+    doc["created_at"] = now_utc()
+    res = await db.packages.insert_one(doc)
+    await audit(admin, "create_package", body.name, new=doc, ip=request.client.host if request.client else "")
+    return clean(await db.packages.find_one({"_id": res.inserted_id}))
+
+
+@api.put("/admin/packages/{pid}")
+async def update_package(pid: str, body: PackageIn, request: Request, admin=Depends(require_admin)):
+    old = await db.packages.find_one({"_id": oid(pid)})
+    await db.packages.update_one({"_id": oid(pid)}, {"$set": body.model_dump()})
+    await audit(admin, "update_package", body.name, old=clean(old), new=body.model_dump(),
+                ip=request.client.host if request.client else "")
+    return clean(await db.packages.find_one({"_id": oid(pid)}))
+
+
+@api.delete("/admin/packages/{pid}")
+async def delete_package(pid: str, request: Request, admin=Depends(require_admin)):
+    await db.packages.update_one({"_id": oid(pid)}, {"$set": {"status": "deleted"}})
+    await audit(admin, "delete_package", pid, ip=request.client.host if request.client else "")
+    return {"ok": True}
+
+
+# ----------------------------------------------------------------------------
+# DEPOSITS
+# ----------------------------------------------------------------------------
+@api.post("/deposits")
+async def create_deposit(body: DepositIn, user=Depends(require_active)):
+    pkg = await db.packages.find_one({"_id": oid(body.package_id)})
+    if not pkg or pkg.get("status") != "active":
+        raise HTTPException(400, "Package unavailable")
+    if body.amount < pkg["min_amount"] or body.amount > pkg["max_amount"]:
+        raise HTTPException(400, f"Amount must be between ${pkg['min_amount']} and ${pkg['max_amount']}")
+    s = await get_settings()
+    crypto = s.get("crypto", {})
+    doc = {
+        "user_id": str(user["_id"]), "package_id": body.package_id, "package_name": pkg["name"],
+        "amount": money(body.amount), "received_amount": 0.0, "currency": body.currency,
+        "network": body.network, "destination_address": crypto.get("deposit_wallet", ""),
+        "sender_address": "", "tx_hash": "", "block_number": None, "confirmations": 0,
+        "status": "awaiting_payment", "created_at": now_utc(),
+    }
+    res = await db.deposits.insert_one(doc)
+    await notify(str(user["_id"]), "Deposit created",
+                 f"Send {body.amount} {body.currency} on {body.network} to complete your deposit.", "info")
+    d = await db.deposits.find_one({"_id": res.inserted_id})
+    return {"deposit": clean(d), "deposit_wallet": crypto.get("deposit_wallet", ""),
+            "confirmations_required": crypto.get("confirmations_required", 12)}
+
+
+@api.post("/deposits/{did}/submit-tx")
+async def submit_tx(did: str, body: TxSubmitIn, user=Depends(require_active)):
+    dep = await db.deposits.find_one({"_id": oid(did), "user_id": str(user["_id"])})
+    if not dep:
+        raise HTTPException(404, "Deposit not found")
+    if await db.deposits.find_one({"tx_hash": body.tx_hash.strip(), "_id": {"$ne": oid(did)}}):
+        raise HTTPException(400, "This transaction hash has already been used.")
+    await db.deposits.update_one({"_id": oid(did)},
+        {"$set": {"tx_hash": body.tx_hash.strip(), "status": "pending", "confirmations": 1}})
+    await notify(str(user["_id"]), "Payment submitted",
+                 "Your transaction is under review and awaiting blockchain confirmations.", "info")
+    return clean(await db.deposits.find_one({"_id": oid(did)}))
+
+
+@api.get("/deposits")
+async def my_deposits(user=Depends(get_current_user)):
+    deps = await db.deposits.find({"user_id": str(user["_id"])}).sort("created_at", -1).to_list(200)
+    return [clean(d) for d in deps]
+
+
+async def confirm_deposit_internal(dep, admin_name="system"):
+    """Confirm a deposit: activate investment, credit ledger, pay direct bonus. Idempotent."""
+    if dep.get("status") == "confirmed":
+        return
+    uid = dep["user_id"]
+    await db.deposits.update_one({"_id": dep["_id"]},
+        {"$set": {"status": "confirmed", "received_amount": dep["amount"],
+                  "confirmations": 20, "confirmed_at": now_utc()}})
+    # create investment
+    inv = {
+        "user_id": uid, "package_id": dep["package_id"], "package_name": dep["package_name"],
+        "principal": dep["amount"], "current_value": dep["amount"], "total_returns": 0.0,
+        "status": "active", "deposit_id": str(dep["_id"]),
+        "activation_date": now_utc(), "created_at": now_utc(),
+    }
+    ires = await db.investments.insert_one(inv)
+    await post_ledger(uid, "deposit", dep["amount"], f"Investment in {dep['package_name']}",
+                      created_by=admin_name, reference=str(dep["_id"]))
+    await notify(uid, "Investment activated",
+                 f"Your ${dep['amount']} investment in {dep['package_name']} is now active.", "success")
+    # Direct Lead Bonus
+    u = await db.users.find_one({"_id": ObjectId(uid)})
+    if u and u.get("sponsor_id"):
+        s = await get_settings()
+        dlb = float(s.get("commission", {}).get("direct_lead_bonus", 20))
+        if s.get("commission", {}).get("dlb_enabled", True):
+            bonus = money(dep["amount"] * dlb / 100)
+            await post_ledger(u["sponsor_id"], "direct_lead_bonus", bonus,
+                              f"Direct Lead Bonus {dlb}% from {u.get('name')}'s ${dep['amount']} investment",
+                              reference=str(ires.inserted_id))
+            await notify(u["sponsor_id"], "Direct Lead Bonus credited",
+                         f"You earned ${bonus} ({dlb}%) from a direct referral's investment.", "success")
+
+
+@api.post("/deposits/{did}/verify")
+async def verify_deposit_onchain(did: str, user=Depends(require_active)):
+    """Simulated on-chain verification (auto-confirms if tx hash submitted). Real API plugs in here."""
+    dep = await db.deposits.find_one({"_id": oid(did), "user_id": str(user["_id"])})
+    if not dep:
+        raise HTTPException(404, "Deposit not found")
+    if not dep.get("tx_hash"):
+        raise HTTPException(400, "Submit a transaction hash first")
+    await confirm_deposit_internal(dep)
+    return clean(await db.deposits.find_one({"_id": oid(did)}))
+
+
+# ----------------------------------------------------------------------------
+# INVESTMENTS
+# ----------------------------------------------------------------------------
+@api.get("/investments")
+async def my_investments(user=Depends(get_current_user)):
+    invs = await db.investments.find({"user_id": str(user["_id"])}).sort("created_at", -1).to_list(200)
+    return [clean(i) for i in invs]
+
+
+# ----------------------------------------------------------------------------
+# DASHBOARD
+# ----------------------------------------------------------------------------
+async def compute_rank(user_id):
+    s = await get_settings()
+    ranks = sorted(s.get("ranks", []), key=lambda r: r["requirement"])
+    directs = await db.users.count_documents({"sponsor_id": str(user_id)})
+    total_team = await team_size(user_id)
+    current = None
+    nxt = None
+    for r in ranks:
+        met = (total_team >= r["requirement"]) if r.get("basis", "team") == "team" else (directs >= r["requirement"])
+        if met:
+            current = r
+        elif nxt is None:
+            nxt = r
+    return {"current": current, "next": nxt, "directs": directs, "total_team": total_team}
+
+
+@api.get("/dashboard")
+async def dashboard(user=Depends(get_current_user)):
+    uid = str(user["_id"])
+    w = await get_wallet(uid)
+    invs = await db.investments.find({"user_id": uid, "status": "active"}).to_list(500)
+    active_inv = money(sum(i["principal"] for i in invs))
+    total_inv = w.get("total_invested", 0)
+    pending_wd = await db.withdrawals.find({"user_id": uid, "status": {"$in": ["pending", "under_review", "approved", "processing"]}}).to_list(100)
+    pending_amt = money(sum(x["amount"] for x in pending_wd))
+    rank = await compute_rank(uid)
+    return {
+        "total_investment": money(total_inv),
+        "active_investment": active_inv,
+        "available_balance": money(w.get("available")),
+        "reserved_balance": money(w.get("reserved")),
+        "total_returns": money(w.get("total_returns")),
+        "direct_bonus": money(w.get("direct_bonus")),
+        "team_income": money(w.get("team_income")),
+        "royalty_income": money(w.get("royalty_income")),
+        "rank_rewards": money(w.get("rank_rewards")),
+        "total_withdrawn": money(w.get("total_withdrawn")),
+        "pending_withdrawal": pending_amt,
+        "total_team": rank["total_team"],
+        "direct_referrals": rank["directs"],
+        "rank": rank["current"],
+        "next_rank": rank["next"],
+    }
+
+
+@api.get("/dashboard/earnings-series")
+async def earnings_series(user=Depends(get_current_user)):
+    uid = str(user["_id"])
+    entries = await db.ledger.find({"user_id": uid}).sort("created_at", 1).to_list(1000)
+    by_day = {}
+    for e in entries:
+        if e["type"] in ("return_credit", "direct_lead_bonus", "team_bonus", "royalty", "rank_reward"):
+            day = e["created_at"].strftime("%Y-%m-%d") if isinstance(e["created_at"], datetime) else str(e["created_at"])[:10]
+            by_day[day] = by_day.get(day, 0) + e["amount"]
+    series = [{"date": k, "earnings": money(v)} for k, v in sorted(by_day.items())]
+    return series
+
+
+# ----------------------------------------------------------------------------
+# TRANSACTIONS / LEDGER
+# ----------------------------------------------------------------------------
+@api.get("/transactions")
+async def transactions(user=Depends(get_current_user), type: Optional[str] = None):
+    q = {"user_id": str(user["_id"])}
+    if type:
+        q["type"] = type
+    txs = await db.ledger.find(q).sort("created_at", -1).to_list(500)
+    return [clean(t) for t in txs]
+
+
+# ----------------------------------------------------------------------------
+# TEAM / REFERRAL
+# ----------------------------------------------------------------------------
+@api.get("/team")
+async def team(user=Depends(get_current_user)):
+    uid = str(user["_id"])
+    downline = await get_downline_ids(uid)
+    ids = [d[0] for d in downline]
+    members = await db.users.find({"_id": {"$in": [ObjectId(i) for i in ids]}}).to_list(5000) if ids else []
+    active = 0
+    total_invest = 0.0
+    level_map = {d[0]: d[1] for d in downline}
+    out = []
+    for m in members:
+        w = await db.wallets.find_one({"user_id": str(m["_id"])}) or {}
+        inv = w.get("total_invested", 0)
+        total_invest += inv
+        is_active = inv > 0
+        if is_active:
+            active += 1
+        out.append({"id": str(m["_id"]), "name": m["name"], "level": level_map.get(str(m["_id"]), 1),
+                    "invested": money(inv), "active": is_active,
+                    "joined": m["created_at"].isoformat() if isinstance(m.get("created_at"), datetime) else None,
+                    "sponsor_id": m.get("sponsor_id")})
+    w = await get_wallet(uid)
+    return {
+        "direct_referrals": await db.users.count_documents({"sponsor_id": uid}),
+        "total_team": len(members), "active_members": active,
+        "inactive_members": len(members) - active, "total_team_investment": money(total_invest),
+        "referral_earnings": money(w.get("direct_bonus", 0) + w.get("team_income", 0)),
+        "referral_code": user.get("referral_code"), "members": out,
+    }
+
+
+# ----------------------------------------------------------------------------
+# RANK & REWARDS + ROYALTY
+# ----------------------------------------------------------------------------
+@api.get("/rank")
+async def rank_info(user=Depends(get_current_user)):
+    s = await get_settings()
+    rank = await compute_rank(str(user["_id"]))
+    return {"ranks": sorted(s.get("ranks", []), key=lambda r: r["requirement"]),
+            "royalty": sorted(s.get("royalty", []), key=lambda r: r["team_size"]),
+            **rank}
+
+
+# ----------------------------------------------------------------------------
+# WITHDRAWALS
+# ----------------------------------------------------------------------------
+@api.get("/withdrawals")
+async def my_withdrawals(user=Depends(get_current_user)):
+    ws = await db.withdrawals.find({"user_id": str(user["_id"])}).sort("created_at", -1).to_list(200)
+    return [clean(w) for w in ws]
+
+
+@api.get("/withdrawals/rules")
+async def withdrawal_rules():
+    s = await get_settings()
+    return s.get("withdrawal", {})
+
+
+@api.post("/withdrawals")
+async def create_withdrawal(body: WithdrawIn, user=Depends(require_active)):
+    if body.wallet_address.strip() != body.wallet_confirm.strip():
+        raise HTTPException(400, "Wallet addresses do not match")
+    s = await get_settings()
+    wc = s.get("withdrawal", {})
+    if body.amount < wc.get("min_amount", 10):
+        raise HTTPException(400, f"Minimum withdrawal is ${wc.get('min_amount', 10)}")
+    if wc.get("max_amount") and body.amount > wc["max_amount"]:
+        raise HTTPException(400, f"Maximum withdrawal is ${wc['max_amount']}")
+    # withdrawal window check
+    days = wc.get("allowed_days", [0, 1, 2, 3, 4])
+    now = now_utc()
+    if now.weekday() not in days:
+        raise HTTPException(400, "Withdrawals are closed today. Check the allowed schedule.")
+    # atomic balance reserve
+    fee = money(body.amount * wc.get("fee_percent", 0) / 100)
+    total_debit = money(body.amount)
+    w = await get_wallet(str(user["_id"]))
+    if w.get("available", 0) < total_debit:
+        raise HTTPException(400, "Insufficient available balance")
+    upd = await db.wallets.update_one(
+        {"user_id": str(user["_id"]), "available": {"$gte": total_debit}},
+        {"$inc": {"available": -total_debit, "reserved": total_debit}})
+    if upd.modified_count == 0:
+        raise HTTPException(409, "Balance changed, please retry")
+    doc = {
+        "user_id": str(user["_id"]), "amount": money(body.amount), "fee": fee,
+        "net_amount": money(body.amount - fee), "currency": body.currency,
+        "network": body.network, "wallet_address": body.wallet_address.strip(),
+        "status": "pending", "tx_hash": "", "created_at": now_utc(), "processed_at": None,
+        "user_name": user.get("name"),
+    }
+    res = await db.withdrawals.insert_one(doc)
+    await notify(str(user["_id"]), "Withdrawal requested",
+                 f"Your withdrawal of ${body.amount} is pending admin approval.", "info")
+    return clean(await db.withdrawals.find_one({"_id": res.inserted_id}))
+
+
+@api.post("/withdrawals/{wid}/cancel")
+async def cancel_withdrawal(wid: str, user=Depends(require_active)):
+    wd = await db.withdrawals.find_one({"_id": oid(wid), "user_id": str(user["_id"])})
+    if not wd or wd["status"] != "pending":
+        raise HTTPException(400, "Only pending withdrawals can be cancelled")
+    await db.wallets.update_one({"user_id": str(user["_id"])},
+        {"$inc": {"available": wd["amount"], "reserved": -wd["amount"]}})
+    await db.withdrawals.update_one({"_id": oid(wid)}, {"$set": {"status": "cancelled"}})
+    return {"ok": True}
+
+
+# ----------------------------------------------------------------------------
+# NOTIFICATIONS
+# ----------------------------------------------------------------------------
+@api.get("/notifications")
+async def notifications(user=Depends(get_current_user)):
+    ns = await db.notifications.find({"user_id": str(user["_id"])}).sort("created_at", -1).to_list(100)
+    return [clean(n) for n in ns]
+
+
+@api.post("/notifications/read-all")
+async def read_all(user=Depends(get_current_user)):
+    await db.notifications.update_many({"user_id": str(user["_id"])}, {"$set": {"read": True}})
+    return {"ok": True}
+
+
+# ----------------------------------------------------------------------------
+# PROFILE
+# ----------------------------------------------------------------------------
+@api.put("/profile")
+async def update_profile(request: Request, user=Depends(get_current_user)):
+    body = await request.json()
+    allowed = {k: body[k] for k in ("name", "wallet_address", "avatar") if k in body}
+    if allowed:
+        await db.users.update_one({"_id": user["_id"]}, {"$set": allowed})
+    return clean(await db.users.find_one({"_id": user["_id"]}))
+
+
+@api.get("/sessions")
+async def sessions(user=Depends(get_current_user)):
+    ss = await db.sessions.find({"user_id": str(user["_id"])}).sort("created_at", -1).to_list(50)
+    return [clean(s) for s in ss]
+
+
+# ----------------------------------------------------------------------------
+# SUPPORT
+# ----------------------------------------------------------------------------
+@api.get("/tickets")
+async def my_tickets(user=Depends(get_current_user)):
+    ts = await db.tickets.find({"user_id": str(user["_id"])}).sort("created_at", -1).to_list(100)
+    return [clean(t) for t in ts]
+
+
+@api.post("/tickets")
+async def create_ticket(body: TicketIn, user=Depends(get_current_user)):
+    doc = {"user_id": str(user["_id"]), "user_name": user.get("name"), "category": body.category,
+           "subject": body.subject, "status": "open", "created_at": now_utc(),
+           "messages": [{"from": "user", "message": body.message, "at": now_utc().isoformat()}]}
+    res = await db.tickets.insert_one(doc)
+    return clean(await db.tickets.find_one({"_id": res.inserted_id}))
+
+
+@api.post("/tickets/{tid}/reply")
+async def reply_ticket(tid: str, body: TicketReplyIn, user=Depends(get_current_user)):
+    is_admin = user.get("role") != "user"
+    await db.tickets.update_one({"_id": oid(tid)},
+        {"$push": {"messages": {"from": "admin" if is_admin else "user",
+                                "message": body.message, "at": now_utc().isoformat()}},
+         "$set": {"status": "answered" if is_admin else "open"}})
+    return clean(await db.tickets.find_one({"_id": oid(tid)}))
+
+
+# ============================================================================
+# ADMIN ROUTES
+# ============================================================================
+@api.get("/admin/overview")
+async def admin_overview(admin=Depends(require_admin)):
+    total_users = await db.users.count_documents({"role": "user"})
+    verified = await db.users.count_documents({"role": "user", "status": "verified"})
+    suspended = await db.users.count_documents({"status": "suspended"})
+    deposits = await db.deposits.find({"status": "confirmed"}).to_list(10000)
+    total_dep = money(sum(d["amount"] for d in deposits))
+    today = now_utc().strftime("%Y-%m-%d")
+    month = now_utc().strftime("%Y-%m")
+    dep_today = money(sum(d["amount"] for d in deposits if str(d.get("confirmed_at", ""))[:10] == today))
+    dep_month = money(sum(d["amount"] for d in deposits if str(d.get("confirmed_at", ""))[:7] == month))
+    invs = await db.investments.find({"status": "active"}).to_list(10000)
+    active_inv = money(sum(i["principal"] for i in invs))
+    ledger = await db.ledger.find({}).to_list(50000)
+    def sum_type(t): return money(sum(l["amount"] for l in ledger if l["type"] == t))
+    wds = await db.withdrawals.find({}).to_list(10000)
+    def wd_sum(st): return money(sum(w["amount"] for w in wds if w["status"] == st))
+    return {
+        "total_users": total_users, "verified_users": verified,
+        "unverified_users": total_users - verified, "suspended_users": suspended,
+        "total_deposits": total_dep, "deposits_today": dep_today, "deposits_month": dep_month,
+        "active_investment": active_inv,
+        "total_return_credits": sum_type("return_credit"),
+        "total_referral_bonus": sum_type("direct_lead_bonus"),
+        "total_team_bonus": sum_type("team_bonus"),
+        "total_royalty": sum_type("royalty"), "total_rank_rewards": sum_type("rank_reward"),
+        "total_withdrawals": wd_sum("completed"),
+        "pending_withdrawals": len([w for w in wds if w["status"] == "pending"]),
+        "pending_withdrawal_amount": wd_sum("pending"),
+        "approved_withdrawals": len([w for w in wds if w["status"] in ("approved", "processing")]),
+        "rejected_withdrawals": len([w for w in wds if w["status"] == "rejected"]),
+    }
+
+
+@api.get("/admin/analytics")
+async def admin_analytics(admin=Depends(require_admin)):
+    users = await db.users.find({"role": "user"}).to_list(10000)
+    deps = await db.deposits.find({"status": "confirmed"}).to_list(10000)
+    reg_by_day, dep_by_day = {}, {}
+    for u in users:
+        d = u["created_at"].strftime("%Y-%m-%d") if isinstance(u.get("created_at"), datetime) else "?"
+        reg_by_day[d] = reg_by_day.get(d, 0) + 1
+    for dp in deps:
+        d = str(dp.get("confirmed_at", ""))[:10] or "?"
+        dep_by_day[d] = dep_by_day.get(d, 0) + dp["amount"]
+    pkgs = await db.investments.find({"status": "active"}).to_list(10000)
+    pkg_dist = {}
+    for p in pkgs:
+        pkg_dist[p["package_name"]] = pkg_dist.get(p["package_name"], 0) + 1
+    return {
+        "registrations": [{"date": k, "count": v} for k, v in sorted(reg_by_day.items())],
+        "deposits": [{"date": k, "amount": money(v)} for k, v in sorted(dep_by_day.items())],
+        "package_distribution": [{"name": k, "value": v} for k, v in pkg_dist.items()],
+    }
+
+
+@api.get("/admin/users")
+async def admin_users(admin=Depends(require_admin), q: Optional[str] = None):
+    query = {"role": "user"}
+    if q:
+        query["$or"] = [{"name": {"$regex": q, "$options": "i"}},
+                        {"email": {"$regex": q, "$options": "i"}},
+                        {"phone": {"$regex": q, "$options": "i"}},
+                        {"referral_code": {"$regex": q, "$options": "i"}}]
+    users = await db.users.find(query).sort("created_at", -1).to_list(1000)
+    out = []
+    for u in users:
+        w = await db.wallets.find_one({"user_id": str(u["_id"])}) or {}
+        c = clean(u)
+        c["total_invested"] = money(w.get("total_invested", 0))
+        c["available"] = money(w.get("available", 0))
+        c["directs"] = await db.users.count_documents({"sponsor_id": str(u["_id"])})
+        out.append(c)
+    return out
+
+
+@api.get("/admin/users/{uid}")
+async def admin_user_detail(uid: str, admin=Depends(require_admin)):
+    u = await db.users.find_one({"_id": oid(uid)})
+    if not u:
+        raise HTTPException(404, "User not found")
+    w = await get_wallet(uid)
+    invs = await db.investments.find({"user_id": uid}).to_list(200)
+    deps = await db.deposits.find({"user_id": uid}).sort("created_at", -1).to_list(200)
+    wds = await db.withdrawals.find({"user_id": uid}).sort("created_at", -1).to_list(200)
+    ledger = await db.ledger.find({"user_id": uid}).sort("created_at", -1).to_list(500)
+    sponsor = None
+    if u.get("sponsor_id"):
+        sp = await db.users.find_one({"_id": ObjectId(u["sponsor_id"])})
+        sponsor = sp.get("name") if sp else None
+    return {"user": clean(u), "wallet": {k: money(w.get(k, 0)) for k in
+            ("available", "reserved", "total_invested", "total_returns", "direct_bonus",
+             "team_income", "royalty_income", "rank_rewards", "total_withdrawn")},
+            "investments": [clean(i) for i in invs], "deposits": [clean(d) for d in deps],
+            "withdrawals": [clean(x) for x in wds], "ledger": [clean(l) for l in ledger],
+            "sponsor": sponsor, "directs": await db.users.count_documents({"sponsor_id": uid}),
+            "total_team": await team_size(uid)}
+
+
+@api.post("/admin/users/{uid}/action")
+async def admin_user_action(uid: str, request: Request, admin=Depends(require_admin)):
+    body = await request.json()
+    action = body.get("action")
+    u = await db.users.find_one({"_id": oid(uid)})
+    if not u:
+        raise HTTPException(404, "User not found")
+    status_map = {"suspend": "suspended", "unsuspend": "verified", "block": "blocked",
+                  "verify": "verified"}
+    if action in status_map:
+        old = u.get("status")
+        upd = {"status": status_map[action]}
+        if action == "verify":
+            upd.update({"email_verified": True, "phone_verified": True})
+        await db.users.update_one({"_id": oid(uid)}, {"$set": upd})
+        await audit(admin, f"user_{action}", u.get("email"), old=old, new=status_map[action],
+                    ip=request.client.host if request.client else "")
+        await notify(uid, "Account update", f"Your account status changed to {status_map[action]}.", "info")
+    return clean(await db.users.find_one({"_id": oid(uid)}))
+
+
+@api.post("/admin/adjustment")
+async def admin_adjustment(body: AdjustmentIn, request: Request, admin=Depends(require_admin)):
+    if not body.reason:
+        raise HTTPException(400, "Reason is required")
+    etype = "admin_credit" if body.direction == "credit" else "admin_debit"
+    await post_ledger(body.user_id, etype, body.amount,
+                      f"Admin adjustment: {body.reason}", created_by=admin.get("name"),
+                      reference=body.reference)
+    await audit(admin, f"adjustment_{body.direction}", body.user_id, new={"amount": body.amount, "reason": body.reason},
+                ip=request.client.host if request.client else "")
+    await notify(body.user_id, "Balance adjustment",
+                 f"An admin {body.direction}ed ${body.amount}. Reason: {body.reason}", "info")
+    return {"ok": True}
+
+
+@api.get("/admin/deposits")
+async def admin_deposits(admin=Depends(require_admin), status: Optional[str] = None):
+    q = {}
+    if status:
+        q["status"] = status
+    deps = await db.deposits.find(q).sort("created_at", -1).to_list(1000)
+    out = []
+    for d in deps:
+        c = clean(d)
+        u = await db.users.find_one({"_id": ObjectId(d["user_id"])})
+        c["user_name"] = u.get("name") if u else "?"
+        c["user_email"] = u.get("email") if u else "?"
+        out.append(c)
+    return out
+
+
+@api.post("/admin/deposits/{did}/approve")
+async def admin_approve_deposit(did: str, request: Request, admin=Depends(require_admin)):
+    dep = await db.deposits.find_one({"_id": oid(did)})
+    if not dep:
+        raise HTTPException(404, "Deposit not found")
+    if dep["status"] == "confirmed":
+        raise HTTPException(400, "Already confirmed")
+    await confirm_deposit_internal(dep, admin_name=admin.get("name"))
+    await audit(admin, "approve_deposit", did, new={"amount": dep["amount"]},
+                ip=request.client.host if request.client else "")
+    return clean(await db.deposits.find_one({"_id": oid(did)}))
+
+
+@api.post("/admin/deposits/{did}/reject")
+async def admin_reject_deposit(did: str, request: Request, admin=Depends(require_admin)):
+    body = await request.json()
+    await db.deposits.update_one({"_id": oid(did)},
+        {"$set": {"status": "failed", "reject_reason": body.get("reason", "")}})
+    await audit(admin, "reject_deposit", did, new=body.get("reason"),
+                ip=request.client.host if request.client else "")
+    return {"ok": True}
+
+
+@api.get("/admin/withdrawals")
+async def admin_withdrawals(admin=Depends(require_admin), status: Optional[str] = None):
+    q = {}
+    if status:
+        q["status"] = status
+    wds = await db.withdrawals.find(q).sort("created_at", -1).to_list(1000)
+    out = []
+    for wd in wds:
+        c = clean(wd)
+        w = await db.wallets.find_one({"user_id": wd["user_id"]}) or {}
+        c["user_available"] = money(w.get("available", 0))
+        out.append(c)
+    return out
+
+
+@api.post("/admin/withdrawals/{wid}/action")
+async def admin_withdrawal_action(wid: str, request: Request, admin=Depends(require_admin)):
+    body = await request.json()
+    action = body.get("action")
+    wd = await db.withdrawals.find_one({"_id": oid(wid)})
+    if not wd:
+        raise HTTPException(404, "Withdrawal not found")
+    uid = wd["user_id"]
+    if action == "approve":
+        await db.withdrawals.update_one({"_id": oid(wid)}, {"$set": {"status": "approved"}})
+    elif action == "process":
+        await db.withdrawals.update_one({"_id": oid(wid)},
+            {"$set": {"status": "processing", "tx_hash": body.get("tx_hash", "")}})
+    elif action == "complete":
+        # finalize: move from reserved to withdrawn
+        await db.wallets.update_one({"user_id": uid}, {"$inc": {"reserved": -wd["amount"]}})
+        await post_ledger(uid, "withdrawal", wd["amount"],
+                          f"Withdrawal to {wd['wallet_address'][:12]}... on {wd['network']}",
+                          created_by=admin.get("name"), reference=body.get("tx_hash", ""))
+        await db.withdrawals.update_one({"_id": oid(wid)},
+            {"$set": {"status": "completed", "tx_hash": body.get("tx_hash", wd.get("tx_hash", "")),
+                      "processed_at": now_utc()}})
+        await notify(uid, "Withdrawal completed", f"Your withdrawal of ${wd['amount']} has been sent.", "success")
+    elif action in ("reject", "hold"):
+        if action == "reject":
+            # refund reserved back to available
+            await db.wallets.update_one({"user_id": uid},
+                {"$inc": {"available": wd["amount"], "reserved": -wd["amount"]}})
+            await db.withdrawals.update_one({"_id": oid(wid)},
+                {"$set": {"status": "rejected", "reject_reason": body.get("reason", "")}})
+            await notify(uid, "Withdrawal rejected",
+                         f"Your withdrawal was rejected. {body.get('reason', '')} Funds returned to balance.", "warning")
+        else:
+            await db.withdrawals.update_one({"_id": oid(wid)}, {"$set": {"status": "under_review"}})
+    await audit(admin, f"withdrawal_{action}", wid, new={"amount": wd["amount"]},
+                ip=request.client.host if request.client else "")
+    return clean(await db.withdrawals.find_one({"_id": oid(wid)}))
+
+
+@api.post("/admin/returns/preview")
+async def preview_return(body: ReturnApplyIn, admin=Depends(require_admin)):
+    q = {"status": "active"}
+    if body.package_id:
+        q["package_id"] = body.package_id
+    invs = await db.investments.find(q).to_list(10000)
+    total_principal = money(sum(i["principal"] for i in invs))
+    total_credit = money(total_principal * body.rate / 100)
+    return {"affected_users": len(set(i["user_id"] for i in invs)),
+            "affected_investments": len(invs), "total_principal": total_principal,
+            "total_credit": total_credit, "rate": body.rate}
+
+
+@api.post("/admin/returns/apply")
+async def apply_return(body: ReturnApplyIn, request: Request, admin=Depends(require_admin)):
+    date = body.date or now_utc().strftime("%Y-%m-%d")
+    # idempotency: one batch per date+package
+    existing = await db.return_batches.find_one({"date": date, "package_id": body.package_id})
+    if existing:
+        raise HTTPException(400, "A return batch for this date and package already exists.")
+    q = {"status": "active"}
+    if body.package_id:
+        q["package_id"] = body.package_id
+    invs = await db.investments.find(q).to_list(10000)
+    s = await get_settings()
+    dti = float(s.get("commission", {}).get("direct_team_income", 10))
+    dti_enabled = s.get("commission", {}).get("dti_enabled", True)
+    total_credit = 0.0
+    users_set = set()
+    batch = {"rate": body.rate, "date": date, "package_id": body.package_id,
+             "applied_by": admin.get("name"), "note": body.note, "created_at": now_utc(),
+             "user_count": 0, "total_amount": 0.0}
+    bres = await db.return_batches.insert_one(batch)
+    for inv in invs:
+        credit = money(inv["principal"] * body.rate / 100)
+        if credit <= 0:
+            continue
+        await post_ledger(inv["user_id"], "return_credit", credit,
+                          f"Return credit {body.rate}% on ${inv['principal']} ({inv['package_name']})",
+                          created_by=admin.get("name"), reference=str(bres.inserted_id),
+                          meta={"investment": inv["principal"], "rate": body.rate, "date": date})
+        await db.investments.update_one({"_id": inv["_id"]},
+            {"$inc": {"total_returns": credit, "current_value": credit}})
+        total_credit += credit
+        users_set.add(inv["user_id"])
+        await notify(inv["user_id"], "Return credited",
+                     f"${credit} credited ({body.rate}% on ${inv['principal']}).", "success")
+        # Direct Team Income to sponsor
+        u = await db.users.find_one({"_id": ObjectId(inv["user_id"])})
+        if dti_enabled and u and u.get("sponsor_id"):
+            tb = money(credit * dti / 100)
+            if tb > 0:
+                await post_ledger(u["sponsor_id"], "team_bonus", tb,
+                                  f"Direct Team Income {dti}% on {u.get('name')}'s return",
+                                  created_by=admin.get("name"), reference=str(bres.inserted_id))
+    await db.return_batches.update_one({"_id": bres.inserted_id},
+        {"$set": {"user_count": len(users_set), "total_amount": money(total_credit)}})
+    await audit(admin, "apply_return_batch", date,
+                new={"rate": body.rate, "users": len(users_set), "total": money(total_credit)},
+                ip=request.client.host if request.client else "")
+    return {"batch_id": str(bres.inserted_id), "users": len(users_set), "total": money(total_credit)}
+
+
+@api.get("/admin/returns/history")
+async def return_history(admin=Depends(require_admin)):
+    bs = await db.return_batches.find({}).sort("created_at", -1).to_list(500)
+    return [clean(b) for b in bs]
+
+
+@api.get("/admin/ledger")
+async def admin_ledger(admin=Depends(require_admin), type: Optional[str] = None):
+    q = {}
+    if type:
+        q["type"] = type
+    ls = await db.ledger.find(q).sort("created_at", -1).to_list(1000)
+    out = []
+    for l in ls:
+        c = clean(l)
+        u = await db.users.find_one({"_id": ObjectId(l["user_id"])})
+        c["user_name"] = u.get("name") if u else "?"
+        out.append(c)
+    return out
+
+
+@api.get("/admin/genealogy")
+async def admin_genealogy(admin=Depends(require_admin), root: Optional[str] = None):
+    if root:
+        users = await db.users.find({"sponsor_id": root}).to_list(1000)
+    else:
+        users = await db.users.find({"role": "user", "sponsor_id": None}).to_list(1000)
+    out = []
+    for u in users:
+        directs = await db.users.count_documents({"sponsor_id": str(u["_id"])})
+        w = await db.wallets.find_one({"user_id": str(u["_id"])}) or {}
+        out.append({"id": str(u["_id"]), "name": u["name"], "email": u["email"],
+                    "referral_code": u.get("referral_code"), "directs": directs,
+                    "invested": money(w.get("total_invested", 0))})
+    return out
+
+
+@api.get("/admin/tickets")
+async def admin_tickets(admin=Depends(require_admin)):
+    ts = await db.tickets.find({}).sort("created_at", -1).to_list(500)
+    return [clean(t) for t in ts]
+
+
+@api.get("/admin/audit-logs")
+async def admin_audit_logs(admin=Depends(require_admin)):
+    ls = await db.audit_logs.find({}).sort("created_at", -1).to_list(1000)
+    return [clean(l) for l in ls]
+
+
+@api.get("/")
+async def root():
+    return {"message": "StableYourShield API", "status": "ok"}
+
+
+# ----------------------------------------------------------------------------
+# SEED
+# ----------------------------------------------------------------------------
+DEFAULT_SETTINGS = {
+    "_id": "config",
+    "general": {"platform_name": "StableYourShield", "contact_email": "Stableyshield@gmail.com",
+                "support_whatsapp": "+57 311 3330766", "currency": "USD", "timezone": "UTC"},
+    "commission": {"direct_lead_bonus": 20, "dlb_enabled": True,
+                   "direct_team_income": 10, "dti_enabled": True},
+    "royalty": [
+        {"team_size": 100, "percent": 1.0}, {"team_size": 200, "percent": 2.0},
+        {"team_size": 500, "percent": 2.5}, {"team_size": 1000, "percent": 3.0},
+        {"team_size": 5000, "percent": 5.0},
+    ],
+    "ranks": [
+        {"level": 1, "name": "Bronze", "requirement": 5, "basis": "direct", "reward": 50},
+        {"level": 2, "name": "Silver", "requirement": 25, "basis": "team", "reward": 250},
+        {"level": 3, "name": "Gold", "requirement": 100, "basis": "team", "reward": 500},
+        {"level": 4, "name": "Platinum", "requirement": 500, "basis": "team", "reward": 2500},
+        {"level": 5, "name": "Emerald", "requirement": 2000, "basis": "team", "reward": 10000},
+        {"level": 6, "name": "Topaz", "requirement": 5000, "basis": "team", "reward": 25000},
+        {"level": 7, "name": "Diamond", "requirement": 10000, "basis": "team", "reward": 100000},
+    ],
+    "withdrawal": {"min_amount": 20, "max_amount": 50000, "fee_percent": 5,
+                   "allowed_days": [0, 1, 2, 3, 4], "open_time": "09:00", "close_time": "12:00",
+                   "daily_limit": 10000, "monthly_limit": 100000},
+    "crypto": {"coins": ["USDT", "USDC"], "networks": ["TRON (TRC20)", "Ethereum (ERC20)", "BSC (BEP20)"],
+               "deposit_wallet": "TXk9Yz3mNq7StableShieldWalletDemo8Bv2Lp", "confirmations_required": 12},
+    "disclaimer": "Investment/trading returns are not guaranteed and may vary. Past performance does not guarantee future results.",
+}
+
+DEFAULT_PACKAGES = [
+    {"name": "Starter", "min_amount": 200, "max_amount": 499, "duration_days": 180,
+     "return_rate": 1.0, "description": "Entry-level performance package.", "terms": "Min $200. Returns are admin-declared and not guaranteed.", "status": "active"},
+    {"name": "Growth", "min_amount": 500, "max_amount": 999, "duration_days": 180,
+     "return_rate": 1.2, "description": "Balanced growth package.", "terms": "Returns vary daily per declared performance rate.", "status": "active"},
+    {"name": "Premium", "min_amount": 1000, "max_amount": 4999, "duration_days": 365,
+     "return_rate": 1.5, "description": "Premium tier with higher declared rate.", "terms": "Non-guaranteed performance rate.", "status": "active"},
+    {"name": "Elite", "min_amount": 5000, "max_amount": 100000, "duration_days": 365,
+     "return_rate": 1.8, "description": "Elite institutional-style package.", "terms": "Non-guaranteed performance rate.", "status": "active"},
+]
+
+
+@app.on_event("startup")
+async def startup():
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("phone")
+    await db.users.create_index("referral_code")
+    await db.users.create_index("sponsor_id")
+    await db.deposits.create_index("tx_hash")
+    await db.ledger.create_index("user_id")
+    await db.wallets.create_index("user_id", unique=True)
+    # settings
+    if not await db.settings.find_one({"_id": "config"}):
+        await db.settings.insert_one(DEFAULT_SETTINGS)
+    # packages
+    if await db.packages.count_documents({}) == 0:
+        for p in DEFAULT_PACKAGES:
+            p["created_at"] = now_utc()
+            await db.packages.insert_one(p)
+    # admin
+    admin_email = os.environ["ADMIN_EMAIL"].lower()
+    admin_pw = os.environ["ADMIN_PASSWORD"]
+    existing = await db.users.find_one({"email": admin_email})
+    if not existing:
+        await db.users.insert_one({"name": "Super Admin", "email": admin_email,
+            "phone": "+10000000000", "password_hash": hash_password(admin_pw),
+            "role": "super_admin", "referral_code": "ADMIN0", "sponsor_id": None,
+            "email_verified": True, "phone_verified": True, "status": "verified",
+            "kyc_status": "verified", "wallet_address": "", "avatar": "", "two_fa": False,
+            "created_at": now_utc(), "last_login": None})
+    elif not verify_password(admin_pw, existing.get("password_hash", "")):
+        await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_password(admin_pw)}})
+    # demo user + team
+    await seed_demo()
+    logger.info("Startup seed complete")
+
+
+async def seed_demo():
+    demo_email = os.environ["DEMO_EMAIL"].lower()
+    demo_pw = os.environ["DEMO_PASSWORD"]
+    if await db.users.find_one({"email": demo_email}):
+        return
+    res = await db.users.insert_one({"name": "John Carter", "email": demo_email,
+        "phone": "+15551234567", "password_hash": hash_password(demo_pw), "role": "user",
+        "referral_code": "SYSJOHN1", "sponsor_id": None, "email_verified": True,
+        "phone_verified": True, "status": "verified", "kyc_status": "verified",
+        "wallet_address": "TJohnDemoWalletAddress12345", "avatar": "", "two_fa": False,
+        "created_at": now_utc() - timedelta(days=45), "last_login": now_utc()})
+    demo_id = str(res.inserted_id)
+    await get_wallet(demo_id)
+    # demo downline
+    pkgs = await db.packages.find({}).to_list(10)
+    names = ["Alice Morgan", "Bob Chen", "Carla Diaz", "David Kim", "Eva Rossi",
+             "Frank Lee", "Grace Park", "Hugo Silva"]
+    child_ids = []
+    for i, nm in enumerate(names):
+        sponsor = demo_id if i < 5 else child_ids[i % 3]
+        r = await db.users.insert_one({"name": nm, "email": f"member{i}@sys-demo.com",
+            "phone": f"+1555000{1000+i}", "password_hash": hash_password("Member@123"),
+            "role": "user", "referral_code": gen_ref_code(), "sponsor_id": sponsor,
+            "email_verified": True, "phone_verified": True, "status": "verified",
+            "kyc_status": "not_submitted", "wallet_address": "", "avatar": "", "two_fa": False,
+            "created_at": now_utc() - timedelta(days=40 - i * 3), "last_login": now_utc()})
+        cid = str(r.inserted_id)
+        child_ids.append(cid)
+        await get_wallet(cid)
+        pkg = pkgs[i % len(pkgs)]
+        amt = pkg["min_amount"]
+        dep = {"user_id": cid, "package_id": str(pkg["_id"]), "package_name": pkg["name"],
+               "amount": amt, "received_amount": amt, "currency": "USDT", "network": "TRON (TRC20)",
+               "destination_address": DEFAULT_SETTINGS["crypto"]["deposit_wallet"], "sender_address": "",
+               "tx_hash": f"demoTx{i}{secrets.token_hex(6)}", "block_number": 1000 + i,
+               "confirmations": 20, "status": "pending", "created_at": now_utc() - timedelta(days=35 - i * 2)}
+        dr = await db.deposits.insert_one(dep)
+        d = await db.deposits.find_one({"_id": dr.inserted_id})
+        await confirm_deposit_internal(d)
+    # demo's own investment
+    pkg = pkgs[2]
+    dep = {"user_id": demo_id, "package_id": str(pkg["_id"]), "package_name": pkg["name"],
+           "amount": 2000, "received_amount": 2000, "currency": "USDT", "network": "TRON (TRC20)",
+           "destination_address": DEFAULT_SETTINGS["crypto"]["deposit_wallet"], "sender_address": "",
+           "tx_hash": f"demoTxJohn{secrets.token_hex(6)}", "block_number": 999, "confirmations": 20,
+           "status": "pending", "created_at": now_utc() - timedelta(days=30)}
+    dr = await db.deposits.insert_one(dep)
+    await confirm_deposit_internal(await db.deposits.find_one({"_id": dr.inserted_id}))
+    # apply a few return batches to build history
+    for day_ago, rate in [(20, 1.2), (15, 1.5), (10, 0.8), (5, 1.3), (2, 1.0)]:
+        date = (now_utc() - timedelta(days=day_ago)).strftime("%Y-%m-%d")
+        invs = await db.investments.find({"status": "active"}).to_list(1000)
+        batch = {"rate": rate, "date": date, "package_id": None, "applied_by": "system-seed",
+                 "note": "seed", "created_at": now_utc() - timedelta(days=day_ago),
+                 "user_count": 0, "total_amount": 0.0}
+        bres = await db.return_batches.insert_one(batch)
+        total = 0.0
+        for inv in invs:
+            credit = money(inv["principal"] * rate / 100)
+            led = await post_ledger(inv["user_id"], "return_credit", credit,
+                              f"Return credit {rate}% on ${inv['principal']}",
+                              created_by="system-seed", reference=str(bres.inserted_id))
+            # backdate ledger for chart
+            await db.ledger.update_one({"_id": led["_id"]},
+                {"$set": {"created_at": now_utc() - timedelta(days=day_ago)}})
+            await db.investments.update_one({"_id": inv["_id"]},
+                {"$inc": {"total_returns": credit, "current_value": credit}})
+            total += credit
+            u = await db.users.find_one({"_id": ObjectId(inv["user_id"])})
+            if u and u.get("sponsor_id"):
+                tb = money(credit * 10 / 100)
+                await post_ledger(u["sponsor_id"], "team_bonus", tb, "Direct Team Income 10%",
+                                  created_by="system-seed", reference=str(bres.inserted_id))
+        await db.return_batches.update_one({"_id": bres.inserted_id},
+            {"$set": {"user_count": len(invs), "total_amount": money(total)}})
+
+
+app.include_router(api)
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    client.close()

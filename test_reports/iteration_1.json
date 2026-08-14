@@ -1,0 +1,39 @@
+{
+  "summary": "First iteration full E2E: backend pytest 14/14 pass (auth incl register/duplicate/OTP, dashboard for demo user, packages, deposit + duplicate tx, returns preview/apply + idempotency, withdrawals full flow + cancel refund, admin overview/users/adjustment, RBAC). Fixed a 500 on POST /api/auth/verify-otp caused by naive vs tz-aware datetime comparison of otps.expires_at. Frontend E2E: demo user login lands /dashboard with stat cards ($2200 total, $1544.92 available, $138 returns, $1380 direct bonus, 8 team); My Team page shows SYSJOHN1 + members; Deposit page shows all 4 packages + history; admin login lands /admin with overview stats; Returns page loads with preview form + 6 batch history entries ($156, $154, $200.20, $123.20, $231, $184.80); Withdrawals/Packages/Settings admin nav all routable.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "/api/auth/verify-otp", "issue": "TypeError comparing naive Mongo datetime with tz-aware now_utc() -> 500. FIXED in server.py line 432 by normalising tz."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [
+      {"screen": "Charts (Earnings/Deposit volume)", "issues": ["Recharts logs 'width(-1) and height(-1)' warnings during initial paint; not visible to user but should set explicit min-height on ResponsiveContainer to avoid noisy console."]}
+    ]
+  },
+  "test_report_links": ["/app/backend/tests/backend_test.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [
+    "Optional: set minHeight on Recharts ResponsiveContainer to silence chart size warnings.",
+    "Consider storing datetimes as tz-aware or normalising at read time consistently across all Mongo comparisons (same class of bug could recur elsewhere)."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 1387 lines in one file - split into routers (auth, deposits, withdrawals, admin, returns) as it grows.",
+    "post_ledger and wallet updates are not in a Mongo transaction: post_ledger does wallets.update_one then ledger.insert_one - a crash between the two would desynchronize wallet & ledger. For a financial app, wrap in a session/transaction (replica set) or make it an insert-first-then-update pattern with idempotency key.",
+    "Withdrawal check `w.get('available', 0) < total_debit` uses fee_percent but `total_debit = money(body.amount)` ignores fee (fee is deducted from net_amount, correct), but note admin 'complete' posts ledger for full wd['amount'] not net - user is charged full amount which is correct only if fee stays with platform; ensure product intent.",
+    "google_auth uses blocking `requests.get` inside async endpoint - use httpx.AsyncClient to avoid blocking event loop.",
+    "Login attempt lockout keyed by `ip:identifier` uses request.client.host which behind ingress may be the ingress IP for all users -> could lock out all users after 5 total bad attempts. Consider X-Forwarded-For or per-identifier only.",
+    "No pagination on /api/admin/users, /api/admin/deposits, /api/admin/ledger (to_list(1000/50000)). Will not scale.",
+    "compute_rank iterates ranks by requirement asc and sets `current` on met; but `next` is set to the first non-met rank without ensuring it comes AFTER current - logically OK because sorted, but 'basis' differences (direct vs team) can misclassify next.",
+    "Passwords: bcrypt rounds default (12) - fine. Login returns JWT in body AND expects cookie fallback but cookie is never set by /auth/login - inconsistent with `access_token` cookie read in get_current_user."
+  ],
+  "updated_files": ["/app/backend/server.py", "/app/backend/tests/backend_test.py"],
+  "success_rate": {"backend": "100%", "frontend": "100%"},
+  "test_credentials": "Admin admin@stableyourshield.com/Admin@12345, Demo john@stableyourshield.com/Demo@12345 (as documented in /app/memory/test_credentials.md).",
+  "seed_data_creation": "Test users created via /api/auth/register with TEST_ / sys-test.com prefixes; TEST_ withdrawal + adjustment entries added to demo user ledger. Return batch for date=2030-01-XX (future) created for idempotency test; safe from clashing with seed batches.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend test file at /app/backend/tests/backend_test.py uses BASE_URL env var and covers 14 flows across 6 classes. Rerun via: `python -m pytest backend/tests/backend_test.py -v`. Note: TestWithdrawals depends on demo user having available balance and today being a weekday (allowed_days=[0..4]). If run on Sat/Sun, withdrawal create will fail with 'Withdrawals are closed today' - adjust settings.withdrawal.allowed_days or skip.",
+  "rca of the issue": "OTP verify 500 RCA: db.otps.find_one returns expires_at as a naive datetime (Motor/pymongo default) while now_utc() is timezone-aware; Python raises TypeError on '<' comparison. Fix normalises the stored value by attaching timezone.utc when tzinfo is None prior to comparison. Steps to reproduce: POST /auth/verify-otp with any wrong code for a freshly registered user -> 500 (pre-fix). Mitigation applied in /app/backend/server.py verify_otp handler."
+}

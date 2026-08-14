@@ -1,0 +1,130 @@
+{
+  "theme": "light",
+  "archetype": "SWISS & HIGH-CONTRAST mixed with OLD MONEY TECH (Modern Institutional)",
+  "colors": {
+    "primary": "#2563EB", 
+    "primary_hover": "#1D4ED8",
+    "accent_gold": "#D97706",
+    "accent_gold_hover": "#B45309",
+    "sidebar_bg": "#0B1120", 
+    "sidebar_text": "#F8FAFC",
+    "sidebar_active": "#1E293B",
+    "background": "#FFFFFF",
+    "background_alt": "#F8FAFC",
+    "card_bg": "#FFFFFF",
+    "card_light_blue": "#EFF6FF",
+    "text_primary": "#0F172A",
+    "text_secondary": "#475569",
+    "text_muted": "#64748B",
+    "border": "#E2E8F0",
+    "success": "#10B981",
+    "success_bg": "#D1FAE5",
+    "warning": "#F59E0B",
+    "warning_bg": "#FEF3C7",
+    "danger": "#EF4444",
+    "danger_bg": "#FEE2E2",
+    "info": "#3B82F6",
+    "info_bg": "#DBEAFE"
+  },
+  "typography": {
+    "font_families": {
+      "headings": "Outfit, sans-serif",
+      "body": "Manrope, sans-serif",
+      "mono": "IBM Plex Mono, monospace"
+    },
+    "guidelines": {
+      "h1": "text-4xl sm:text-5xl font-bold tracking-tight text-slate-900",
+      "h2": "text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900",
+      "h3": "text-xl sm:text-2xl font-medium text-slate-900",
+      "body": "text-base leading-relaxed text-slate-600",
+      "small": "text-sm text-slate-500",
+      "data": "font-mono font-medium text-slate-900 tracking-tight"
+    },
+    "instructions": "Use Outfit for all headings to provide a modern, geometric tech feel. Use Manrope for high-legibility body text. CRITICAL: All financial data, balances, and percentages MUST use IBM Plex Mono to signal institutional precision and auditability. Avoid ultra-light weights; use 400, 500, 600, 700."
+  },
+  "spacing_and_layout": {
+    "bento_grid": "Gridcols-1 md:grid-cols-4 lg:grid-cols-12. Use gap-6 for dashboards, gap-8 to gap-12 for landing pages.",
+    "cards": "rounded-xl border border-slate-200 bg-white shadow-sm p-6",
+    "buttons": "rounded-lg px-4 py-2 font-medium transition-all duration-200",
+    "dashboard_density": "High density for data tables, but maintain generous whitespace around key metrics to project calm and stability."
+  },
+  "visual_enhancers": {
+    "shadows": "Use subtle ambient shadows (shadow-sm, shadow-md) on cards. Avoid deep, heavy drop shadows.",
+    "borders": "1px solid border-slate-200 for structure. Active states use primary blue.",
+    "glassmorphism": "Used strictly for sticky top-nav (backdrop-blur-md bg-white/80). Do not use on data cards to ensure maximum readability.",
+    "anti_patterns": "NO Casino-like visuals. NO neon gradients. NO flashing profit animations. NO fake countdown timers. NO 'Inter' or 'Roboto'."
+  },
+  "component_guidelines": {
+    "buttons": "Primary: bg-blue-600 text-white hover:bg-blue-700. Secondary: bg-white text-slate-700 border border-slate-300 hover:bg-slate-50. Accent: bg-amber-600 text-white hover:bg-amber-700.",
+    "inputs": "Shadcn inputs. bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500.",
+    "badges": "rounded-full px-2.5 py-0.5 text-xs font-medium. Use success/warning/danger backgrounds mapped to text colors for status.",
+    "charts": "Recharts. Use Monotone lines. Calm colors (blue, emerald). No heavy fill gradients. Ensure tooltips are clean and precise.",
+    "tables": "Shadcn tables. Left-align text, right-align numerical data (using monospace font). Subtle hover state on rows (hover:bg-slate-50)."
+  },
+  "layout_blueprints": {
+    "landing_page": {
+      "nav": "Sticky glassmorphism header. Logo left, links center, Login/Register right (Login secondary, Register primary).",
+      "hero": "Two-column. Left: H1, subheadline emphasizing 'StableYourShield', CTA, Disclaimers. Right: Abstract architectural/tech visual or clean dashboard mockup.",
+      "sections": [
+        "How it works (3 step grid)",
+        "Features (Bento grid)",
+        "Packages (Pricing cards - $200/$500/$1000/$5000 with clear 'Estimated Return' language)",
+        "Performance Disclaimer (Full width, bold, undeniable visibility)",
+        "Referral & Rank Program",
+        "FAQ",
+        "Footer (Dark navy, gold accents, legal disclaimers)"
+      ]
+    },
+    "user_dashboard": {
+      "sidebar": "Dark Navy (#0B1120) with white text. Gold accent for active state indicator.",
+      "topbar": "White bg, breadcrumbs left, notifications/profile right.",
+      "content": "Overview Cards (Total Inv, Active Inv, Balances). Next row: Performance charts. Next: Quick actions (Deposit, Withdraw).",
+      "navigation": ["Overview", "My Investments", "Deposit", "Withdraw", "Transactions", "My Team", "Rank & Rewards", "Support", "Settings"]
+    },
+    "admin_dashboard": {
+      "sidebar": "Dark Navy, distinct from user dashboard (maybe an 'Admin' badge next to logo).",
+      "topbar": "White bg, global search, admin profile.",
+      "content": "High-density data. System overview cards (Total Deposits, Pending Withdrawals, Active Users). Approvals workflow tables.",
+      "navigation": ["Dashboard", "User Management", "Deposits", "Withdrawals", "Packages", "Returns Manager", "Genealogy", "Settings", "Audit Logs"]
+    }
+  },
+  "accessibility": {
+    "contrast": "Ensure all text meets WCAG AA standards. Text on blue primary buttons must be pure white.",
+    "testing": "All interactive elements (buttons, inputs, links, tabs) MUST include data-testid attributes for testing."
+  },
+  "media": {
+    "instructions": "Use real photography for lifestyle/business context. Use high-quality abstract geometry for tech/finance backgrounds.",
+    "image_urls": {
+      "hero_background": {
+        "url": "https://images.unsplash.com/photo-1594655151913-93647a6d998e",
+        "description": "low angle photography of high rise building, use as a subtle overlay or hero accent"
+      },
+      "platform_showcase": {
+        "url": "https://images.unsplash.com/photo-1752118464902-86b98126e88d",
+        "description": "businessman typing on a laptop, professional clean background for 'How it Works' or 'About' sections"
+      },
+      "abstract_texture": {
+        "url": "https://images.unsplash.com/photo-1658070781328-0c173542795f",
+        "description": "close-up of a blue and yellow design, use for premium package cards or rank tiers"
+      }
+    }
+  },
+  "compliance_and_copy": {
+    "mandatory_disclaimer": "Investment/trading returns are not guaranteed and may vary. Past performance does not guarantee future results.",
+    "terminology": {
+      "allowed": ["Estimated Return", "Declared Return", "Performance Rate", "Current Return Rate", "Target ROI"],
+      "forbidden": ["Guaranteed Return", "Risk-Free", "Sure Profit", "Jackpot"]
+    }
+  },
+  "UNIVERSAL_GUIDELINES_FOR_MAIN_AGENT": [
+    "You MUST NOT apply universal transition (transition: all). Use specific properties.",
+    "Do not center align the app container. No '.App { text-align: center; }'.",
+    "Always use modern button styles (rounded-lg) with proper interaction states.",
+    "Never use AI assistant emojis (🤖, 💡, etc) for icons. Use Lucide React.",
+    "Ensure generous spacing (p-6, p-8) inside major containers to avoid cramped UI.",
+    "Main agent relies on the provided image URLs. NEVER use placeholder text.",
+    "All interactive elements MUST include a 'data-testid' attribute.",
+    "Do not use complete transparent background in headers or overlays over content. Use backdrop-blur with bg-white/80 or bg-black/60.",
+    "Use 'sonner' for toast notifications."
+  ]
+}
