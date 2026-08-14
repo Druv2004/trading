@@ -72,6 +72,8 @@ def clean(doc):
         elif isinstance(v, datetime):
             d[k] = v.isoformat()
     d.pop("password_hash", None)
+    d.pop("totp_secret", None)
+    d.pop("totp_pending_secret", None)
     return d
 
 
@@ -93,6 +95,15 @@ def create_token(user_id: str, role: str) -> str:
     payload = {"sub": user_id, "role": role, "type": "access",
                "exp": now_utc() + timedelta(days=7)}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def create_challenge_token(user_id: str) -> str:
+    payload = {"sub": user_id, "type": "2fa_challenge",
+               "exp": now_utc() + timedelta(minutes=5)}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+import pyotp
 
 
 async def get_current_user(request: Request) -> dict:
@@ -530,11 +541,70 @@ async def login(body: LoginIn, request: Request):
     if user.get("status") == "blocked":
         raise HTTPException(403, "Your account has been blocked. Contact support.")
     await db.login_attempts.delete_one({"identifier": key})
+    if user.get("two_fa"):
+        return {"requires_2fa": True, "challenge_token": create_challenge_token(str(user["_id"]))}
+    return await _finalize_login(user, request, ip)
+
+
+async def _finalize_login(user, request, ip):
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"last_login": now_utc()}})
     await db.sessions.insert_one({"user_id": str(user["_id"]), "ip": ip,
         "device": request.headers.get("User-Agent", "Unknown")[:120], "created_at": now_utc()})
     token = create_token(str(user["_id"]), user["role"])
     return {"token": token, "user": clean(user)}
+
+
+class TotpIn(BaseModel):
+    code: str
+
+
+@api.post("/auth/login/2fa")
+async def login_2fa(request: Request):
+    body = await request.json()
+    challenge = body.get("challenge_token", "")
+    code = str(body.get("code", "")).strip()
+    try:
+        payload = jwt.decode(challenge, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        if payload.get("type") != "2fa_challenge":
+            raise HTTPException(401, "Invalid 2FA challenge")
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "2FA challenge expired. Please log in again.")
+    user = await db.users.find_one({"_id": ObjectId(payload["sub"]), "two_fa": True})
+    if not user or not pyotp.TOTP(user["totp_secret"]).verify(code, valid_window=1):
+        raise HTTPException(401, "Invalid authenticator code")
+    ip = request.client.host if request.client else "?"
+    return await _finalize_login(user, request, ip)
+
+
+@api.post("/auth/2fa/setup")
+async def totp_setup(user=Depends(get_current_user)):
+    if user.get("two_fa"):
+        raise HTTPException(409, "Two-factor authentication is already enabled")
+    secret = pyotp.random_base32()
+    uri = pyotp.TOTP(secret).provisioning_uri(name=user["email"], issuer_name="StableYourShield")
+    await db.users.update_one({"_id": user["_id"]}, {"$set": {"totp_pending_secret": secret}})
+    return {"otpauth_uri": uri, "secret": secret}
+
+
+@api.post("/auth/2fa/confirm")
+async def totp_confirm(body: TotpIn, user=Depends(get_current_user)):
+    secret = user.get("totp_pending_secret")
+    if not secret or not pyotp.TOTP(secret).verify(str(body.code).strip(), valid_window=1):
+        raise HTTPException(400, "Invalid authenticator code")
+    await db.users.update_one({"_id": user["_id"]},
+        {"$set": {"two_fa": True, "totp_secret": secret}, "$unset": {"totp_pending_secret": ""}})
+    await notify(str(user["_id"]), "Two-factor enabled", "Authenticator 2FA is now protecting your account.", "success")
+    return clean(await db.users.find_one({"_id": user["_id"]}))
+
+
+@api.post("/auth/2fa/disable")
+async def totp_disable(body: TotpIn, user=Depends(get_current_user)):
+    if not user.get("two_fa") or not pyotp.TOTP(user.get("totp_secret", "")).verify(str(body.code).strip(), valid_window=1):
+        raise HTTPException(400, "Invalid authenticator code")
+    await db.users.update_one({"_id": user["_id"]},
+        {"$set": {"two_fa": False}, "$unset": {"totp_secret": "", "totp_pending_secret": ""}})
+    await notify(str(user["_id"]), "Two-factor disabled", "Authenticator 2FA has been turned off.", "warning")
+    return clean(await db.users.find_one({"_id": user["_id"]}))
 
 
 @api.post("/auth/google")
@@ -602,10 +672,18 @@ async def verify_otp(body: OtpVerifyIn, user=Depends(get_current_user)):
 @api.post("/auth/resend-otp")
 async def resend_otp(user=Depends(get_current_user)):
     uid = str(user["_id"])
+    existing = await db.otps.find_one({"user_id": uid})
+    if existing and existing.get("last_sent"):
+        last = existing["last_sent"]
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        elapsed = (now_utc() - last).total_seconds()
+        if elapsed < 60:
+            raise HTTPException(429, f"Please wait {int(60 - elapsed)}s before requesting a new code.")
     email_otp, phone_otp = gen_otp(), gen_otp()
     await db.otps.update_one({"user_id": uid},
         {"$set": {"email_code": email_otp, "phone_code": phone_otp,
-                  "expires_at": now_utc() + timedelta(minutes=10)}}, upsert=True)
+                  "expires_at": now_utc() + timedelta(minutes=10), "last_sent": now_utc()}}, upsert=True)
     demo = await dispatch_otps(user, email_otp, phone_otp)
     live = (not demo.get("email")) or (not demo.get("phone"))
     msg = "Verification codes sent." if live else "OTP sent (demo mode shows codes on screen)."
@@ -947,6 +1025,16 @@ async def create_withdrawal(body: WithdrawIn, user=Depends(require_active)):
     now = now_utc()
     if now.weekday() not in days:
         raise HTTPException(400, "Withdrawals are closed today. Check the allowed schedule.")
+    # payout wallet cooling-off period after a wallet change
+    cooldown_h = wc.get("wallet_cooldown_hours", 24)
+    changed = user.get("wallet_changed_at")
+    if cooldown_h and changed:
+        if changed.tzinfo is None:
+            changed = changed.replace(tzinfo=timezone.utc)
+        hrs = (now - changed).total_seconds() / 3600
+        if hrs < cooldown_h:
+            remaining = int(cooldown_h - hrs) + 1
+            raise HTTPException(400, f"Payout wallet was changed recently. Withdrawals are locked for {remaining} more hour(s) for your security.")
     # atomic balance reserve
     fee = money(body.amount * wc.get("fee_percent", 0) / 100)
     total_debit = money(body.amount)
@@ -1004,6 +1092,13 @@ async def read_all(user=Depends(get_current_user)):
 async def update_profile(request: Request, user=Depends(get_current_user)):
     body = await request.json()
     allowed = {k: body[k] for k in ("name", "wallet_address", "avatar") if k in body}
+    # Track payout wallet changes for the withdrawal cooling-off window
+    if "wallet_address" in allowed:
+        new_wallet = (allowed["wallet_address"] or "").strip()
+        if new_wallet != (user.get("wallet_address") or "").strip():
+            allowed["wallet_changed_at"] = now_utc()
+            await notify(str(user["_id"]), "Payout wallet changed",
+                         "For your security, withdrawals are paused for a short cooling-off period after a wallet change.", "warning")
     if allowed:
         await db.users.update_one({"_id": user["_id"]}, {"$set": allowed})
     return clean(await db.users.find_one({"_id": user["_id"]}))
@@ -1498,7 +1593,7 @@ DEFAULT_SETTINGS = {
     ],
     "withdrawal": {"min_amount": 20, "max_amount": 50000, "fee_percent": 5,
                    "allowed_days": [0, 1, 2, 3, 4], "open_time": "09:00", "close_time": "12:00",
-                   "daily_limit": 10000, "monthly_limit": 100000},
+                   "daily_limit": 10000, "monthly_limit": 100000, "wallet_cooldown_hours": 24},
     "crypto": {"coins": ["USDT", "USDC"], "networks": ["TRON (TRC20)", "Ethereum (ERC20)", "BSC (BEP20)"],
                "deposit_wallet": "TXk9Yz3mNq7StableShieldWalletDemo8Bv2Lp", "confirmations_required": 12},
     "disclaimer": "Investment/trading returns are not guaranteed and may vary. Past performance does not guarantee future results.",

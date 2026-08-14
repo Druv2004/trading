@@ -73,6 +73,7 @@ export default function AdminSettings() {
           <div><Label>Allowed days (0=Mon..6=Sun, comma)</Label><Input className="mt-1.5" value={(cfg.withdrawal.allowed_days || []).join(",")} onChange={(e) => upd("withdrawal.allowed_days", e.target.value.split(",").filter((x) => x !== "").map(Number))} /></div>
           <div><Label>Open time</Label><Input className="mt-1.5" value={cfg.withdrawal.open_time} onChange={(e) => upd("withdrawal.open_time", e.target.value)} /></div>
           <div><Label>Close time</Label><Input className="mt-1.5" value={cfg.withdrawal.close_time} onChange={(e) => upd("withdrawal.close_time", e.target.value)} /></div>
+          <div><Label>Wallet-change cooldown (hours)</Label><Input type="number" className="mt-1.5" value={cfg.withdrawal.wallet_cooldown_hours ?? 24} onChange={(e) => upd("withdrawal.wallet_cooldown_hours", Number(e.target.value))} data-testid="set-wallet-cooldown" /></div>
           <Button onClick={() => save(["withdrawal"])} className="bg-blue-600 hover:bg-blue-700 sm:col-span-2">Save withdrawal rules</Button>
         </div></TabsContent>
 
